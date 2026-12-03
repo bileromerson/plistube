@@ -21,7 +21,7 @@ import os
 import sys
 
 # Permite rodar `python /qualquer/caminho/plpython.py` de qualquer pasta.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
 
 from comandos import ORDEM  # noqa: E402
 
