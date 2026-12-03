@@ -73,7 +73,7 @@ def registrar(conexao: sqlite3.Connection, de: Iterable[str], para: Iterable[str
     if not de or not para or de == para or any(rm._normalize_text(n) == "unknown" for n in para):
         return False
     conexao.execute(
-        "INSERT OR REPLACE INTO music.correcoes_artistas (chave, de_json, para_json, video_key, canal) "
+        "INSERT OR REPLACE INTO correcoes_artistas (chave, de_json, para_json, video_key, canal) "
         "VALUES (?, ?, ?, ?, ?)",
         (chave(de), json.dumps(de, ensure_ascii=False), json.dumps(para, ensure_ascii=False), video_key, canal),
     )
@@ -85,7 +85,7 @@ def registrar(conexao: sqlite3.Connection, de: Iterable[str], para: Iterable[str
 def carregar(conexao: sqlite3.Connection) -> list[Regra]:
     try:
         linhas = conexao.execute(
-            "SELECT chave, de_json, para_json, video_key FROM music.correcoes_artistas ORDER BY criada_em, rowid"
+            "SELECT chave, de_json, para_json, video_key FROM correcoes_artistas ORDER BY criada_em, rowid"
         ).fetchall()
     except sqlite3.DatabaseError:
         return []
@@ -199,6 +199,7 @@ def _plano(conexao: sqlite3.Connection, salvo: dict, linha: sqlite3.Row, regra: 
 
 def aplicar(conexao: sqlite3.Connection, args: Any) -> int:
     import aplicar_metadados
+    import banco
     import pltube
     from comandos.review import STATUS_FILTRO, _linhas
 
@@ -217,7 +218,7 @@ def aplicar(conexao: sqlite3.Connection, args: Any) -> int:
     print(f"{len(regras)} correção(ões) de artista guardada(s). Conferindo as faixas da lista uma por uma…\n")
     resolvidas = parciais = recusadas = erros = 0
     for linha in _linhas(conexao, STATUS_FILTRO["open"], getattr(args, "busca", "") or ""):
-        salvo = pltube.carregar_resolucao(conexao, linha["video_key"])
+        salvo = banco.carregar_resolucao(conexao, linha["video_key"])
         if not salvo:
             continue
         meta = salvo["result"].get("metadata") or {}

@@ -1,6 +1,7 @@
 """Grava uma correção de metadados numa faixa: tags do MP3, banco, pasta do artista e M3U.
 
-Usado pelo `review --answer`, pelo `review --apply` e pelo `artists fix`.
+Usado pelo `review --answer`, pelo `review --apply` e pelo `artists fix`. Nas M3Us, só as
+linhas da faixa corrigida mudam (caminho e #EXTINF); o resto da playlist fica como está.
 Uma correção é descrita como um registro com campos "usar_*"/"*_final" (título, artistas,
 álbum, ISRC) e "confirmar_manual"; `_montar_plano` monta o resultado novo e
 `_aplicar_plano` grava tudo, voltando o MP3 ao original se algo falhar.
@@ -9,13 +10,14 @@ Não consulta a internet e não baixa áudio.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
 import tempfile
 from typing import Any
 
+import banco
+import m3u
 import pltube
 
 SIM = {"sim", "s", "yes", "y", "1", "true", "verdadeiro"}
@@ -62,7 +64,7 @@ def _montar_plano(
     chave = (registro.get("video_key") or "").strip()
     if not re.fullmatch(r"youtube:[A-Za-z0-9_-]{6,20}|url:[a-f0-9]{64}", chave):
         raise ValueError("video_key ausente ou inválida; gere novamente a fila com --modelo-hibrido")
-    salvo = pltube.carregar_resolucao(conexao, chave)
+    salvo = banco.carregar_resolucao(conexao, chave)
     if not salvo:
         raise ValueError(f"não há resolução no SQLite para {chave}")
     audio_path = _validar_audio(salvo.get("audio_path") or "", pasta_musicas)
@@ -151,29 +153,11 @@ def _montar_plano(
     }
 
 
-def _atualizar_playlist(conexao, video_key: str, playlist_dir: str) -> None:
-    csv_paths = conexao.execute(
-        "SELECT DISTINCT csv_path FROM playlist_items WHERE video_key = ?",
-        (video_key,),
-    ).fetchall()
-    for item in csv_paths:
-        csv_path = item[0]
-        nome = os.path.splitext(os.path.basename(csv_path))[0]
-        linhas = conexao.execute(
-            "SELECT title, artist, duration, path FROM playlist_items "
-            "WHERE csv_path = ? ORDER BY row_index",
-            (csv_path,),
-        ).fetchall()
-        entradas = [
-            (
-                linha["title"], linha["artist"], linha["duration"],
-                pltube._resolver_caminho_banco(linha["path"], conexao),
-            )
-            for linha in linhas
-        ]
-        pltube.escrever_playlist(
-            os.path.join(playlist_dir, f"{nome}.m3u"), entradas, nome, append=False
-        )
+def _atualizar_playlists(conexao, video_key: str, antigo: str, novo: str, playlist_dir: str) -> None:
+    """Nas M3Us, só as linhas desta música mudam (caminho e #EXTINF com o título/artista
+    novos). A ordem, as outras músicas e o que o `sync` colocou ficam como estão."""
+    pastas = banco.pastas_m3u(conexao, [playlist_dir])
+    m3u.trocar(m3u.arquivos(pastas), {m3u.chave(antigo): (novo, banco.extinf_da_faixa(conexao, video_key))})
 
 
 def _aplicar_plano(conexao, plano: dict[str, Any], playlist_dir: str) -> None:
@@ -188,34 +172,8 @@ def _aplicar_plano(conexao, plano: dict[str, Any], playlist_dir: str) -> None:
         if not pltube.aplicar_tags_hibridas(caminho, plano["result"]):
             raise RuntimeError("não foi possível gravar as tags do MP3")
 
-        metadata = plano["result"]["metadata"]
-        artistas = metadata.get("artists") or []
-        conexao.execute(
-            """UPDATE music.metadata_resolution
-               SET status = ?, result_json = ?, updated_at = CURRENT_TIMESTAMP
-               WHERE video_key = ?""",
-            (
-                plano["result"]["status"],
-                json.dumps(plano["result"], ensure_ascii=False),
-                plano["video_key"],
-            ),
-        )
-        conexao.execute(
-            """UPDATE video_cache SET title = ?, artists_json = ?, status = 'complete',
-               error = '' WHERE video_key = ?""",
-            (
-                str(metadata.get("title") or ""),
-                json.dumps(artistas, ensure_ascii=False),
-                plano["video_key"],
-            ),
-        )
-        conexao.execute(
-            "UPDATE playlist_items SET title = ?, artist = ? WHERE video_key = ?",
-            (str(metadata.get("title") or ""), " | ".join(artistas), plano["video_key"]),
-        )
-        pltube._salvar_metadados_musica(
-            conexao, plano["video_key"], plano["result"]
-        )
+        # Uma linha só no banco: título, artistas, status e a identificação ficam juntos.
+        banco.salvar_resolucao(conexao, plano["video_key"], plano["result"], commit=False)
         # Correção manual também ensina se o canal é do artista ou um re-upload.
         pltube.aprender_artistas(conexao, plano["result"], "manual")
         pltube.aprender_artistas(conexao, plano["result"], "review")
@@ -229,8 +187,9 @@ def _aplicar_plano(conexao, plano: dict[str, Any], playlist_dir: str) -> None:
         if os.path.exists(backup):
             os.unlink(backup)
 
+    antigo = plano["audio_path"]
     _reorganizar_arquivo(conexao, plano)
-    _atualizar_playlist(conexao, plano["video_key"], playlist_dir)
+    _atualizar_playlists(conexao, plano["video_key"], antigo, plano["audio_path"], playlist_dir)
 
 
 def _reorganizar_arquivo(conexao, plano: dict[str, Any]) -> None:
@@ -243,11 +202,7 @@ def _reorganizar_arquivo(conexao, plano: dict[str, Any]) -> None:
         return
     novo = pltube.mover_para_artista_principal(caminho, artistas)
     if novo != caminho:
-        relativo = pltube._caminho_relativo_banco(novo, conexao)
-        conexao.execute("UPDATE music.metadata_resolution SET audio_path = ? WHERE video_key = ?",
-                        (relativo, plano["video_key"]))
-        conexao.execute("UPDATE video_cache SET path = ? WHERE video_key = ?", (relativo, plano["video_key"]))
-        conexao.execute("UPDATE playlist_items SET path = ? WHERE video_key = ?", (relativo, plano["video_key"]))
+        banco.mudar_caminho(conexao, plano["video_key"], novo)  # o caminho fica num lugar só
         conexao.commit()
         plano["audio_path"] = novo
     for artista in artistas[1:]:

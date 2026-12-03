@@ -1,0 +1,8 @@
+# Fora do pacote de download dos releases (o "Source code (zip)" do GitHub e o git archive):
+# testes, configuração do editor, notas pessoais e os CSVs de playlist de quem desenvolve.
+tests/ export-ignore
+csvs/ export-ignore
+.vscode/ export-ignore
+lembrar.md export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

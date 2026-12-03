@@ -48,7 +48,6 @@ URL_TOKEN = "https://accounts.spotify.com/api/token"
 ESCOPOS = "playlist-read-private playlist-read-collaborative user-library-read"
 REDIRECT_PADRAO = "http://127.0.0.1:8888/callback"
 ARQUIVO_LOGIN = Path.home() / ".cache" / "pltube" / "spotify_login.json"
-ARQUIVO_PADRAO = "spotify.csv"
 COLUNAS = ("playlist", "playlist_id", "snapshot_id", "position", "track_id", "isrc",
            "artists", "title", "album", "duration_ms", "added_at", "url")
 CURTIDAS_ID, CURTIDAS_NOME = "liked", "Músicas Curtidas"

@@ -1,4 +1,5 @@
 {
+    "python.analysis.extraPaths": ["./scripts"],
     "workbench.colorCustomizations": {
         "activityBar.background": "#3E253D",
         "titleBar.activeBackground": "#573356",

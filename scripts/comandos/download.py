@@ -91,7 +91,7 @@ def criar_parser(prog: str = "plpython.py download") -> argparse.ArgumentParser:
     p = novo_parser(prog, "Baixa o áudio dos vídeos dos CSVs e gera uma M3U por CSV. O artista é "
                           "procurado no banco de artistas e no YouTube Music: achou = CONFIRMADO; "
                           "não achou = NAO_CONFIRMADO (baixa do mesmo jeito, na pasta do palpite). "
-                          "Confira as NAO_CONFIRMADO em sql/musicas.sqlite3.", EXEMPLOS)
+                          "Confira as NAO_CONFIRMADO com review ou em sql/biblioteca.sqlite3.", EXEMPLOS)
     adicionar_opcoes(p, update=False)
     return traduzir_ajuda(p)
 
@@ -109,7 +109,6 @@ def executar(args: argparse.Namespace, *, update: bool = False) -> int:
         args.base_dir = os.path.dirname(os.path.abspath(args.base_dir))
     if update:
         args.reprocess = True
-    args.state_file = args.downloads_db
     args.cookies_ytdlp = cookies_ytdlp(args)
     return pltube.executar(args)
 

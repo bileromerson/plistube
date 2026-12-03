@@ -160,8 +160,8 @@ def listar(conexao: sqlite3.Connection, busca: str = "") -> list[Artista]:
     for l in conexao.execute(f"SELECT artista_id, variante FROM {ESQUEMA}.variantes ORDER BY variante"):
         if int(l[0]) in artistas:
             artistas[int(l[0])].variantes.append(l[1])
-    if _tem_tabela(conexao, "music", "music_tracks"):
-        for (artistas_json,) in conexao.execute("SELECT artists_json FROM music.music_tracks"):
+    if _tem_tabela(conexao, "main", "music_tracks"):
+        for (artistas_json,) in conexao.execute("SELECT artists_json FROM music_tracks"):
             try:
                 nomes = json.loads(artistas_json or "[]")
             except (TypeError, ValueError):
@@ -275,14 +275,14 @@ def remover(conexao: sqlite3.Connection, nome: str) -> str:
 
 def importar_biblioteca(conexao: sqlite3.Connection) -> int:
     """Traz os artistas das faixas CONFIRMADO do banco de músicas."""
-    if not _tem_tabela(conexao, "music", "music_tracks"):
+    if not _tem_tabela(conexao, "main", "music_tracks"):
         return 0
     from collections import Counter
 
     antes = conexao.execute(f"SELECT COUNT(*) FROM {ESQUEMA}.artistas").fetchone()[0]
     grafias: Counter[str] = Counter()
     for (artistas_json,) in conexao.execute(
-        "SELECT artists_json FROM music.music_tracks WHERE metadata_status = 'CONFIRMADO'"
+        "SELECT artists_json FROM music_tracks WHERE metadata_status = 'CONFIRMADO'"
     ).fetchall():
         try:
             grafias.update(str(n).strip() for n in json.loads(artistas_json or "[]") if str(n).strip())

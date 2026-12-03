@@ -79,13 +79,6 @@ def _similarity(left: str, right: str) -> float:
     return max(direct, reordered)
 
 
-_VARIANTE = re.compile(
-    r"\s*[\[(【]([^\])】]*\b(?:slowed|sped\s*up|speed\s*up|nightcore|daycore|reverb|8d|"
-    r"bass\s*boost(?:ed)?|pitched|acelerad[oa]|lento)\b[^\])】]*)[\])】]",
-    re.I,
-)
-
-
 _RUIDO_PARENTESES = re.compile(
     r"\s*[\[(【](?:[^\])】]*?\b(?:official|oficial|lyrics?|letras?|legendad[oa]|"
     r"tradu[cç][aã]o|visuali[sz]er|audio|áudio|video|vídeo|clipe|mv|hd|4k|hq|release|"
@@ -379,12 +372,6 @@ def _sem_espaco(texto: str) -> str:
 
 def _mesmo_titulo(a: str, b: str) -> bool:
     return bool(_sem_espaco(a)) and _sem_espaco(_sem_parenteses(a)) == _sem_espaco(_sem_parenteses(b))
-
-
-def _nome_inteiro(nome: str, pedaco: str) -> bool:
-    """O pedaço é o nome todo (só muda a grafia), e não "Outro & Nome"."""
-    a, b = _sem_espaco(nome), _sem_espaco(_sem_parenteses(pedaco))
-    return bool(a and b) and (a == b or _similarity(a, b) >= 0.88)
 
 
 def artista_nas_partes(

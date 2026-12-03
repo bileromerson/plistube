@@ -8,7 +8,6 @@ executado diretamente: use `python plpython.py download ...`.
 from __future__ import annotations
 
 import argparse
-import copy
 import csv
 import hashlib
 import json
@@ -24,12 +23,14 @@ import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import banco
+import m3u
 import progresso
 import verbose
 from verbose import curto, v, vv, vvv
 import identificar_musica
 from textos import (
-    _DESCRICAO_REUPLOAD, _mesmo_nome, _nome_canal_limpo,
+    _DESCRICAO_REUPLOAD,
     _normalize_text as _normalizar_texto,
     dividir_artistas, ler_descricao_youtube_music, normalize_isrc,
 )
@@ -75,7 +76,7 @@ _ULTIMA_CONSULTA_YOUTUBE: float | None = None
 INFO_YOUTUBE: dict[str, dict[str, Any]] = {}
 # Conta do Google (cookies) para o yt-dlp: {"cookiesfrombrowser": (...)} ou {"cookiefile": ...}
 COOKIES_YTDLP: dict[str, Any] = {}
-_ULTIMO_STATUS_GRAVADO: dict[str, str] = {}  # só para o -vv não repetir a mesma linha
+M3U_EXPLICITA = False  # -p nesta execução: as M3Us vão para lá (senão, ficam onde já estão)
 _DICA_LOGIN_MOSTRADA = False
 MAX_INFO_YOUTUBE = 50
 
@@ -84,7 +85,7 @@ def verificar_diretorios(args: argparse.Namespace) -> None:
     """--csvfile aponta para os CSVs; diretórios de saída ficam na pasta de execução."""
     global BASE_DIR, WORK_DIR, SONGS_DIR, PLAYLISTS_DIR, LOG_FILE, ROW, ARTIST_LINKS
     global ESPERAR_BLOQUEIO, PAUSA_YOUTUBE, COOKIES_YTDLP
-    global ARTISTAS_DB
+    global ARTISTAS_DB, M3U_EXPLICITA
 
     caminho_csv = os.path.abspath(args.base_dir or os.getcwd())
     if os.path.isfile(caminho_csv):
@@ -103,6 +104,7 @@ def verificar_diretorios(args: argparse.Namespace) -> None:
         if args.playlist_dir
         else os.path.join(WORK_DIR, "playlists")
     )
+    M3U_EXPLICITA = bool(args.playlist_dir)
     LOG_FILE = os.path.abspath(args.log_file) if args.log_file else os.path.join(WORK_DIR, "Logs.txt")
     ROW = args.row
     ARTIST_LINKS = args.artist_links
@@ -299,32 +301,9 @@ def obter_chave_video(url: str) -> tuple[str, str]:
     return "url:" + hashlib.sha256(url_normalizada.encode("utf-8")).hexdigest(), ""
 
 
-def assinatura_csv(csv_path: str) -> str:
-    """Assinatura barata por stat: CSVs já concluídos não precisam ser lidos de novo."""
-    stat = os.stat(csv_path)
-    return f"{stat.st_size}:{stat.st_mtime_ns}"
-
-
 def indexar_musicas_locais() -> dict[str, str]:
-    """Reconhece downloads anteriores cujo nome termina em [ID-do-YouTube].mp3."""
-    encontrados: dict[str, str] = {}
-    if not os.path.isdir(SONGS_DIR):
-        return encontrados
-    padrao = re.compile(r" \[([A-Za-z0-9_-]{6,20})\]\.mp3$", re.IGNORECASE)
-    arquivos = []
-    for pasta, subpastas, nomes in os.walk(SONGS_DIR, followlinks=False):
-        subpastas[:] = [nome for nome in subpastas if not os.path.islink(os.path.join(pasta, nome))]
-        for nome in nomes:
-            caminho = os.path.join(pasta, nome)
-            resultado = padrao.search(nome)
-            if resultado and os.path.isfile(caminho) and not os.path.islink(caminho):
-                arquivos.append((caminho, resultado.group(1)))
-    # Compatibilidade com a estrutura antiga; na nova, o arquivo físico fica
-    # na pasta do artista principal e as entradas de colaboradores são links.
-    arquivos.sort(key=lambda item: (os.path.basename(os.path.dirname(item[0])) != "_library", item[0]))
-    for caminho, video_id in arquivos:
-        encontrados.setdefault(video_id, caminho)
-    return encontrados
+    """{ID do vídeo: MP3} dos downloads anteriores (nome termina em [ID-do-YouTube].mp3)."""
+    return banco.indice_de_arquivos(SONGS_DIR)
 
 
 def metadados_de_arquivo_local(path: str, video_id: str, title_hint: str = "") -> dict[str, Any]:
@@ -401,564 +380,6 @@ def metadados_de_arquivo_local(path: str, video_id: str, title_hint: str = "") -
     }
 
 
-def _diretorio_banco(conexao: sqlite3.Connection, schema: str = "main") -> str:
-    """Retorna a pasta do arquivo SQLite; em memória, usa a pasta dos CSVs."""
-    databases = {row[1]: row[2] for row in conexao.execute("PRAGMA database_list")}
-    arquivo = databases.get(schema, "")
-    return os.path.dirname(os.path.abspath(arquivo)) if arquivo else WORK_DIR
-
-
-def _caminho_relativo_banco(path: str, conexao: sqlite3.Connection) -> str:
-    if not path:
-        return ""
-    return os.path.relpath(os.path.abspath(path), start=_diretorio_banco(conexao))
-
-
-def _resolver_caminho_banco(path: str, conexao: sqlite3.Connection) -> str:
-    if not path:
-        return ""
-    if os.path.isabs(path):
-        return os.path.normpath(path)
-    return os.path.abspath(os.path.join(_diretorio_banco(conexao), path))
-
-
-def _chave_csv(csv_path: str) -> str:
-    """Guarda CSVs relativamente à pasta base para manter o estado portável."""
-    absoluto = csv_path if os.path.isabs(csv_path) else os.path.join(BASE_DIR, csv_path)
-    return os.path.normpath(os.path.relpath(os.path.abspath(absoluto), start=BASE_DIR))
-
-
-def abrir_banco_estado(
-    path: str, metadata_path: str | None = None
-) -> sqlite3.Connection:
-    """Abre o banco de downloads e anexa um segundo arquivo só para metadados."""
-    downloads_path = os.path.abspath(path)
-    pasta = os.path.dirname(downloads_path)
-    os.makedirs(pasta, exist_ok=True)
-    metadata_path = os.path.abspath(
-        metadata_path or os.path.join(pasta, "musicas.sqlite3")
-    )
-    if os.path.normcase(os.path.realpath(downloads_path)) == os.path.normcase(
-        os.path.realpath(metadata_path)
-    ):
-        raise ValueError("downloads.sqlite3 e musicas.sqlite3 precisam ser arquivos diferentes")
-    os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
-    conexao = sqlite3.connect(downloads_path, timeout=30)
-    conexao.row_factory = sqlite3.Row
-    conexao.execute("ATTACH DATABASE ? AS music", (metadata_path,))
-    import banco_artistas
-
-    banco_artistas.anexar(conexao, ARTISTAS_DB or os.path.join(os.path.dirname(metadata_path), "artistas.sqlite3"))
-    conexao.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS video_cache (
-            video_key TEXT PRIMARY KEY,
-            video_id TEXT NOT NULL DEFAULT '',
-            source_url TEXT NOT NULL,
-            status TEXT NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            artists_json TEXT NOT NULL DEFAULT '[]',
-            duration REAL NOT NULL DEFAULT 0,
-            path TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS download_jobs (
-            video_key TEXT PRIMARY KEY,
-            video_id TEXT NOT NULL DEFAULT '',
-            source_url TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'PENDENTE',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            audio_path TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS csv_progress (
-            csv_path TEXT PRIMARY KEY,
-            signature TEXT NOT NULL,
-            next_row INTEGER NOT NULL DEFAULT 0,
-            complete INTEGER NOT NULL DEFAULT 0,
-            total_rows INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE IF NOT EXISTS playlist_items (
-            csv_path TEXT NOT NULL,
-            row_index INTEGER NOT NULL,
-            video_key TEXT NOT NULL,
-            title TEXT NOT NULL,
-            artist TEXT NOT NULL,
-            duration REAL NOT NULL,
-            path TEXT NOT NULL,
-            PRIMARY KEY (csv_path, row_index)
-        );
-        CREATE TABLE IF NOT EXISTS migration_log (
-            source_path TEXT PRIMARY KEY,
-            migrated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS music.metadata_resolution (
-            video_key TEXT PRIMARY KEY,
-            video_id TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            result_json TEXT NOT NULL,
-            audio_path TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS music.music_tracks (
-            video_key TEXT PRIMARY KEY,
-            video_id TEXT NOT NULL DEFAULT '',
-            title TEXT NOT NULL DEFAULT '',
-            artists_json TEXT NOT NULL DEFAULT '[]',
-            album TEXT NOT NULL DEFAULT '',
-            isrc TEXT NOT NULL DEFAULT '',
-            duration REAL NOT NULL DEFAULT 0,
-            thumbnail_url TEXT NOT NULL DEFAULT '',
-            cover_url TEXT NOT NULL DEFAULT '',
-            metadata_status TEXT NOT NULL DEFAULT 'PROVISORIO',
-            source_youtube_json TEXT NOT NULL DEFAULT '{}',
-            provenance_json TEXT NOT NULL DEFAULT '{}',
-            confidence_json TEXT NOT NULL DEFAULT '{}',
-            diagnostics_json TEXT NOT NULL DEFAULT '{}',
-            metadata_json TEXT NOT NULL DEFAULT '{}',
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        """
-    )
-    # Correções de artista feitas no review --answer, para valer nas outras faixas (review --apply).
-    conexao.execute(
-        """CREATE TABLE IF NOT EXISTS music.correcoes_artistas (
-            chave TEXT NOT NULL,
-            de_json TEXT NOT NULL,
-            para_json TEXT NOT NULL,
-            video_key TEXT NOT NULL,
-            canal TEXT NOT NULL DEFAULT '',
-            criada_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (chave, video_key)
-        )"""
-    )
-    conexao.execute(
-        """CREATE TABLE IF NOT EXISTS music.channel_votes (
-            channel_key TEXT NOT NULL,
-            video_key TEXT NOT NULL,
-            channel_name TEXT NOT NULL DEFAULT '',
-            kind TEXT NOT NULL,
-            artist TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (channel_key, video_key)
-        )"""
-    )
-    # Conserta faixas que ficaram NAO_VALIDADO embora a identificação esteja salva.
-    conexao.execute(
-        """UPDATE music.music_tracks SET metadata_status = (
-               SELECT r.status FROM music.metadata_resolution r WHERE r.video_key = music_tracks.video_key)
-           WHERE metadata_status = 'NAO_VALIDADO'
-             AND EXISTS (SELECT 1 FROM music.metadata_resolution r WHERE r.video_key = music_tracks.video_key)"""
-    )
-    colunas_tracks = {
-        linha[1] for linha in conexao.execute("PRAGMA music.table_info(music_tracks)").fetchall()
-    }
-    if "review_note" not in colunas_tracks:
-        conexao.execute(
-            "ALTER TABLE music.music_tracks ADD COLUMN review_note TEXT NOT NULL DEFAULT ''"
-        )
-    migrar_status(conexao)
-    aplicar_confirmacoes_do_sql(conexao)
-    # Compatibilidade de leitura com chamadas antigas e ferramentas locais.
-    conexao.execute(
-        "CREATE TEMP VIEW IF NOT EXISTS metadata_resolution AS "
-        "SELECT * FROM music.metadata_resolution"
-    )
-    conexao.commit()
-    return conexao
-
-
-STATUS_ANTIGOS = {"RESOLVIDO": "CONFIRMADO", "OBSERVAR": "NAO_CONFIRMADO", "PENDENTE": "NAO_CONFIRMADO"}
-
-
-def migrar_status(conexao: sqlite3.Connection) -> None:
-    """Status do modelo antigo (RESOLVIDO/OBSERVAR/PENDENTE) viram CONFIRMADO/NAO_CONFIRMADO."""
-    for antigo, novo in STATUS_ANTIGOS.items():
-        conexao.execute("UPDATE music.music_tracks SET metadata_status = ? WHERE metadata_status = ?", (novo, antigo))
-        conexao.execute(
-            "UPDATE music.metadata_resolution SET status = ?, result_json = json_set(result_json, '$.status', ?) "
-            "WHERE status = ?", (novo, novo, antigo))
-
-
-def aplicar_confirmacoes_do_sql(conexao: sqlite3.Connection) -> int:
-    """Você confere no SQL: em music.music_tracks, troque metadata_status para CONFIRMADO
-    (e, se precisar, corrija title e artists_json). Na próxima execução isso vale para a
-    identificação salva, os artistas entram no banco de artistas e o `update` move o MP3
-    para a pasta certa e regrava as tags."""
-    import banco_artistas
-
-    linhas = conexao.execute(
-        """SELECT t.video_key, t.title, t.artists_json, r.result_json
-           FROM music.music_tracks t JOIN music.metadata_resolution r ON r.video_key = t.video_key
-           WHERE t.metadata_status = 'CONFIRMADO' AND r.status != 'CONFIRMADO'"""
-    ).fetchall()
-    for linha in linhas:
-        try:
-            resultado = json.loads(linha["result_json"])
-            artistas = [str(a).strip() for a in json.loads(linha["artists_json"] or "[]") if str(a).strip()]
-        except (TypeError, ValueError):
-            continue
-        metadata = resultado.setdefault("metadata", {})
-        if linha["title"]:
-            metadata["title"] = linha["title"]
-        if artistas:
-            metadata["artists"], metadata["artist"] = artistas, artistas[0]
-        resultado["status"] = CONFIRMADO
-        resultado["observations"] = []
-        resultado.setdefault("provenance", {})["artists"] = "manual"
-        resultado["confidence"] = {"title": "confirmada_manual", "artists": "confirmada_manual"}
-        resultado["manual_review"] = {"fields": ["title", "artists"], "confirmed": True, "via": "sql"}
-        conexao.execute(
-            "UPDATE music.metadata_resolution SET status = ?, result_json = ?, updated_at = CURRENT_TIMESTAMP "
-            "WHERE video_key = ?", (CONFIRMADO, json.dumps(resultado, ensure_ascii=False), linha["video_key"]))
-        conexao.execute("UPDATE music.music_tracks SET metadata_json = ?, review_note = '' WHERE video_key = ?",
-                        (json.dumps(resultado, ensure_ascii=False), linha["video_key"]))
-        for nome in artistas:
-            banco_artistas.adicionar(conexao, nome, "manual")
-    if linhas:
-        print(f"{len(linhas)} faixa(s) confirmada(s) por você no SQL; rode o update para mover/regravar os MP3.")
-    return len(linhas)
-
-
-def migrar_banco_legado(
-    conexao: sqlite3.Connection, legacy_path: str
-) -> dict[str, int]:
-    """Copia o banco antigo único para os dois bancos novos, sem remover o original."""
-    legacy_path = os.path.abspath(legacy_path)
-    if not os.path.isfile(legacy_path):
-        return {"downloads": 0, "playlists": 0, "metadados": 0}
-    bancos_abertos = {
-        row[2] for row in conexao.execute("PRAGMA database_list") if row[2]
-    }
-    if legacy_path in bancos_abertos:
-        return {"downloads": 0, "playlists": 0, "metadados": 0}
-    chave_migracao = _chave_csv(legacy_path)
-    if conexao.execute(
-        "SELECT 1 FROM migration_log WHERE source_path = ?", (chave_migracao,)
-    ).fetchone():
-        return {"downloads": 0, "playlists": 0, "metadados": 0}
-
-    antigo = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True, timeout=30)
-    antigo.row_factory = sqlite3.Row
-    try:
-        tabelas = {
-            row[0] for row in antigo.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            ).fetchall()
-        }
-        if not (tabelas & {"video_cache", "csv_progress", "playlist_items", "metadata_resolution"}):
-            return {"downloads": 0, "playlists": 0, "metadados": 0}
-
-        migrated = {"downloads": 0, "playlists": 0, "metadados": 0}
-        if "video_cache" in tabelas:
-            for row in antigo.execute("SELECT * FROM video_cache"):
-                data = dict(row)
-                try:
-                    artists = json.loads(data.get("artists_json") or "[]")
-                except json.JSONDecodeError:
-                    artists = []
-                meta = {
-                    "id": data.get("video_id") or "",
-                    "title": data.get("title") or "",
-                    "artists": artists if isinstance(artists, list) else [],
-                    "duration": data.get("duration") or 0,
-                }
-                salvar_video_cache(
-                    conexao, data["video_key"], data.get("source_url") or "",
-                    data.get("status") or "metadata", meta,
-                    _resolver_caminho_banco(data.get("path") or "", antigo)
-                    if data.get("path") else "",
-                    data.get("error") or "",
-                )
-                _salvar_metadados_musica(conexao, data["video_key"], meta)
-                status_map = {
-                    "complete": "CONCLUIDO", "failed": "ERRO", "metadata": "METADADOS"
-                }
-                registrar_job_download(
-                    conexao, data["video_key"], data.get("source_url") or "",
-                    status_map.get(data.get("status"), "PENDENTE"),
-                    video_id=data.get("video_id") or "",
-                    path=_resolver_caminho_banco(data.get("path") or "", antigo)
-                    if data.get("path") else "",
-                    error=data.get("error") or "",
-                )
-                migrated["downloads"] += 1
-
-        if "csv_progress" in tabelas:
-            for row in antigo.execute("SELECT * FROM csv_progress"):
-                data = dict(row)
-                conexao.execute(
-                    """INSERT OR IGNORE INTO csv_progress
-                    (csv_path, signature, next_row, complete, total_rows)
-                    VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        _chave_csv(data["csv_path"]), data.get("signature") or "",
-                        int(data.get("next_row") or 0), int(data.get("complete") or 0),
-                        int(data.get("total_rows") or 0),
-                    ),
-                )
-
-        if "playlist_items" in tabelas:
-            for row in antigo.execute("SELECT * FROM playlist_items"):
-                data = dict(row)
-                conexao.execute(
-                    """INSERT OR IGNORE INTO playlist_items
-                    (csv_path, row_index, video_key, title, artist, duration, path)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        _chave_csv(data["csv_path"]), int(data["row_index"]),
-                        data["video_key"], data.get("title") or "",
-                        data.get("artist") or "", float(data.get("duration") or 0),
-                        _caminho_relativo_banco(
-                            _resolver_caminho_banco(data.get("path") or "", antigo), conexao
-                        ) if data.get("path") else "",
-                    ),
-                )
-                migrated["playlists"] += 1
-
-        if "metadata_resolution" in tabelas:
-            for row in antigo.execute("SELECT * FROM metadata_resolution"):
-                data = dict(row)
-                try:
-                    resultado = json.loads(data.get("result_json") or "{}")
-                except json.JSONDecodeError:
-                    resultado = {}
-                caminho_antigo = data.get("audio_path") or ""
-                audio_path = _resolver_caminho_banco(caminho_antigo, antigo) if caminho_antigo else ""
-                salvar_resolucao(
-                    conexao, data["video_key"], resultado, audio_path
-                )
-                migrated["metadados"] += 1
-
-        conexao.execute(
-            "INSERT INTO migration_log (source_path) VALUES (?)", (chave_migracao,)
-        )
-        conexao.commit()
-        return migrated
-    finally:
-        antigo.close()
-
-
-def ler_video_cache(conexao: sqlite3.Connection, video_key: str) -> dict[str, Any] | None:
-    linha = conexao.execute("SELECT * FROM video_cache WHERE video_key = ?", (video_key,)).fetchone()
-    if not linha:
-        v("SQL", f"{video_key}: ainda não está no banco de downloads")
-        return None
-    registro = dict(linha)
-    v("SQL", f"{video_key}: encontrado no banco (status {registro.get('status')})")
-    registro["artists"] = json.loads(registro.pop("artists_json") or "[]")
-    registro["path"] = _resolver_caminho_banco(registro.get("path") or "", conexao)
-    return registro
-
-
-def registrar_job_download(
-    conexao: sqlite3.Connection,
-    video_key: str,
-    url: str,
-    status: str,
-    *,
-    video_id: str = "",
-    path: str = "",
-    error: str = "",
-) -> None:
-    """Atualiza o acompanhamento da fila sem guardar caminhos absolutos."""
-    conexao.execute(
-        """INSERT INTO download_jobs
-        (video_key, video_id, source_url, status, attempts, audio_path, error)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(video_key) DO UPDATE SET
-        video_id=CASE WHEN excluded.video_id != '' THEN excluded.video_id ELSE download_jobs.video_id END,
-        source_url=excluded.source_url, status=excluded.status,
-        attempts=download_jobs.attempts + CASE WHEN excluded.status = 'BAIXANDO' THEN 1 ELSE 0 END,
-        audio_path=CASE WHEN excluded.audio_path != '' THEN excluded.audio_path ELSE download_jobs.audio_path END,
-        error=excluded.error, updated_at=CURRENT_TIMESTAMP""",
-        (
-            video_key, video_id, url, status, 1 if status == "BAIXANDO" else 0,
-            _caminho_relativo_banco(path, conexao), error,
-        ),
-    )
-
-
-def salvar_video_cache(
-    conexao: sqlite3.Connection,
-    video_key: str,
-    url: str,
-    status: str,
-    meta: dict[str, Any] | None = None,
-    path: str = "",
-    error: str = "",
-) -> None:
-    meta = meta or {}
-    conexao.execute(
-        """INSERT INTO video_cache
-        (video_key, video_id, source_url, status, title, artists_json, duration, path, error)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(video_key) DO UPDATE SET
-        video_id=excluded.video_id, source_url=excluded.source_url, status=excluded.status,
-        title=excluded.title, artists_json=excluded.artists_json, duration=excluded.duration,
-        path=excluded.path, error=excluded.error""",
-        (
-            video_key, str(meta.get("id") or ""), url, status,
-            str(meta.get("title") or ""), json.dumps(meta.get("artists") or [], ensure_ascii=False),
-            float(meta.get("duration") or 0), _caminho_relativo_banco(path, conexao), error,
-        ),
-    )
-
-
-def salvar_item_playlist(
-    conexao: sqlite3.Connection,
-    csv_path: str,
-    row_index: int,
-    video_key: str,
-    meta: dict[str, Any],
-    path: str,
-) -> None:
-    conexao.execute(
-        """INSERT OR REPLACE INTO playlist_items
-        (csv_path, row_index, video_key, title, artist, duration, path)
-        VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (
-            _chave_csv(csv_path), row_index, video_key, meta["title"], ", ".join(meta["artists"]),
-            float(meta.get("duration") or 0), _caminho_relativo_banco(path, conexao),
-        ),
-    )
-
-
-def listar_itens_playlist(conexao: sqlite3.Connection, csv_path: str):
-    rows = conexao.execute(
-        "SELECT title, artist, duration, path FROM playlist_items WHERE csv_path = ? ORDER BY row_index",
-        (csv_path,),
-    ).fetchall()
-    return [
-        (row["title"], row["artist"], row["duration"], _resolver_caminho_banco(row["path"], conexao))
-        for row in rows
-    ]
-
-
-def carregar_resolucao(
-    conexao: sqlite3.Connection, video_key: str
-) -> dict[str, Any] | None:
-    linha = conexao.execute(
-        "SELECT result_json, audio_path FROM music.metadata_resolution WHERE video_key = ?",
-        (video_key,),
-    ).fetchone()
-    if not linha:
-        vv("SQL", f"{video_key}: sem metadados salvos")
-        return None
-    try:
-        resultado = json.loads(linha["result_json"])
-        v("SQL", f"{video_key}: metadados salvos encontrados (status {resultado.get('status')})")
-        return {
-            "result": resultado,
-            "audio_path": _resolver_caminho_banco(linha["audio_path"], conexao),
-        }
-    except (TypeError, json.JSONDecodeError):
-        return None
-
-
-def _salvar_metadados_musica(
-    conexao: sqlite3.Connection, video_key: str, dados: dict[str, Any]
-) -> None:
-    status = dados.get("status")
-    if status and _ULTIMO_STATUS_GRAVADO.get(video_key) != status:
-        _ULTIMO_STATUS_GRAVADO[video_key] = status
-        vv("SQL", f"{video_key}: metadados gravados no banco (status {status})")
-    """Mantém uma linha estruturada por faixa no banco dedicado de músicas."""
-    resultado_hibrido = isinstance(dados.get("metadata"), dict)
-    metadata = dados.get("metadata") if resultado_hibrido else dados
-    metadata = metadata or {}
-    origem = dados.get("source_youtube") or (dados if not resultado_hibrido else {})
-    provenance = dados.get("provenance") or {
-        campo: "youtube" for campo in ("title", "artists", "album", "isrc", "thumbnail_url")
-        if metadata.get(campo)
-    }
-    confidence = dados.get("confidence") or {
-        campo: "provisoria" for campo in provenance
-    }
-    diagnostics_by_source = dados.get("diagnostics_by_source") or {}
-    artists = metadata.get("artists") or []
-    if isinstance(artists, str):
-        artists = [artists]
-    artists = [str(item).strip() for item in artists if str(item).strip()]
-    track_status = str(dados.get("status") or metadata.get("hybrid_status") or "")
-    if not track_status:
-        # Dados crus do YouTube (antes da identificação) não apagam um status já decidido.
-        existente = conexao.execute(
-            "SELECT status FROM music.metadata_resolution WHERE video_key = ?", (video_key,)
-        ).fetchone()
-        track_status = existente[0] if existente else NAO_CONFIRMADO
-    values = (
-        video_key,
-        str(metadata.get("id") or dados.get("video_id") or ""),
-        str(metadata.get("title") or ""),
-        json.dumps(artists, ensure_ascii=False),
-        str(metadata.get("album") or ""),
-        str(metadata.get("isrc") or ""),
-        float(metadata.get("duration") or 0),
-        str(metadata.get("thumbnail_url") or metadata.get("thumbnail") or ""),
-        str(metadata.get("cover_url") or ""),
-        track_status,
-        json.dumps(origem, ensure_ascii=False),
-        json.dumps(provenance, ensure_ascii=False),
-        json.dumps(confidence, ensure_ascii=False),
-        json.dumps(diagnostics_by_source, ensure_ascii=False),
-        json.dumps(dados, ensure_ascii=False),
-        " | ".join(
-            (dados.get("pending_reasons") or []) + (dados.get("observations") or [])
-        ) if track_status in STATUS_REVISAO else "",
-    )
-    conexao.execute(
-        """INSERT INTO music.music_tracks
-        (video_key, video_id, title, artists_json, album, isrc, duration,
-         thumbnail_url, cover_url, metadata_status, source_youtube_json,
-         provenance_json, confidence_json, diagnostics_json, metadata_json, review_note)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(video_key) DO UPDATE SET
-        video_id=excluded.video_id, title=excluded.title,
-        artists_json=excluded.artists_json, album=excluded.album,
-        isrc=excluded.isrc, duration=excluded.duration,
-        thumbnail_url=excluded.thumbnail_url, cover_url=excluded.cover_url,
-        metadata_status=excluded.metadata_status,
-        source_youtube_json=excluded.source_youtube_json,
-        provenance_json=excluded.provenance_json,
-        confidence_json=excluded.confidence_json,
-        diagnostics_json=excluded.diagnostics_json,
-        metadata_json=excluded.metadata_json, review_note=excluded.review_note,
-        updated_at=CURRENT_TIMESTAMP""",
-        values,
-    )
-
-
-def salvar_resolucao(
-    conexao: sqlite3.Connection,
-    video_key: str,
-    resultado: dict[str, Any],
-    audio_path: str = "",
-) -> None:
-    conexao.execute(
-        """INSERT INTO music.metadata_resolution
-        (video_key, video_id, status, result_json, audio_path, updated_at)
-        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(video_key) DO UPDATE SET
-        video_id=excluded.video_id, status=excluded.status,
-        result_json=excluded.result_json,
-        audio_path=CASE WHEN excluded.audio_path != '' THEN excluded.audio_path
-                        ELSE music.metadata_resolution.audio_path END,
-        updated_at=CURRENT_TIMESTAMP""",
-        (
-            video_key,
-            str(resultado.get("video_id") or ""),
-            str(resultado.get("status") or NAO_CONFIRMADO),
-            json.dumps(resultado, ensure_ascii=False),
-            _caminho_relativo_banco(audio_path, conexao),
-        ),
-    )
-    _salvar_metadados_musica(conexao, video_key, resultado)
-    conexao.commit()
-
-
 def meta_do_resultado_hibrido(resultado: dict[str, Any]) -> dict[str, Any]:
     """Converte o resultado do resolver para os campos usados pelo downloader."""
     campos = resultado.get("metadata") or {}
@@ -992,7 +413,7 @@ def carregar_artistas_conhecidos(conexao: sqlite3.Connection | None) -> list[str
         return []
     nomes: dict[str, None] = {}
     for (artistas_json,) in conexao.execute(
-        "SELECT artists_json FROM music.music_tracks WHERE metadata_status = 'CONFIRMADO'"
+        "SELECT artists_json FROM music_tracks WHERE metadata_status = 'CONFIRMADO'"
     ).fetchall():
         try:
             for nome in json.loads(artistas_json or "[]"):
@@ -1019,15 +440,17 @@ def carregar_artistas_conhecidos(conexao: sqlite3.Connection | None) -> list[str
     return list(nomes)
 
 
-def carregar_artistas(conexao: sqlite3.Connection | None) -> identificar_musica.ArtistasConhecidos:
+def carregar_artistas(conexao: sqlite3.Connection | None,
+                      duvidosos_extra: set[str] | None = None) -> identificar_musica.ArtistasConhecidos:
     """Lê uma vez as pastas de artista de songs/ e o banco de artistas (nome certo e variações).
 
     Uma única consulta ao SQL separa os artistas que só têm faixas NAO_CONFIRMADO: as pastas
-    deles foram criadas por um palpite e não contam como artista."""
+    deles foram criadas por um palpite e não contam como artista. `duvidosos_extra`: o mesmo,
+    vindo das tags dos MP3 (quando o banco é recriado do zero)."""
     import banco_artistas
 
     banco: dict[str, str] = {}
-    duvidosos: set[str] = set()
+    duvidosos: set[str] = set(duvidosos_extra or ())
     if conexao is not None:
         try:
             banco = banco_artistas.mapa(conexao)
@@ -1037,7 +460,7 @@ def carregar_artistas(conexao: sqlite3.Connection | None) -> identificar_musica.
             banco.setdefault(banco_artistas.chave(nome), nome)
         try:
             for (artistas_json,) in conexao.execute(
-                "SELECT artists_json FROM music.music_tracks WHERE metadata_status = 'NAO_CONFIRMADO'"
+                "SELECT artists_json FROM music_tracks WHERE metadata_status = 'NAO_CONFIRMADO'"
             ):
                 try:
                     principal = (json.loads(artistas_json or "[]") or [""])[0]
@@ -1200,6 +623,9 @@ def aplicar_tags_hibridas(audio_path: str, resultado: dict[str, Any]) -> bool:
         extra("PLTUBE_METADATA_REVIEW", " | ".join(
             (resultado.get("pending_reasons") or []) + (resultado.get("observations") or [])
         ))
+        # A identificação inteira (fontes, dados do vídeo, correções) também fica no MP3:
+        # se o banco for apagado, `plpython.py db create` recria tudo sem consultar o YouTube.
+        extra(banco.TAG_DADOS, banco.dados_para_mp3(resultado))
         for antigo in ("PLTUBE_METADATA_PROVENANCE", "PLTUBE_METADATA_CONFIDENCE"):
             tags.delall(f"TXXX:{antigo}")
         tags.save(audio_path)
@@ -1628,63 +1054,6 @@ def baixar_musica(
     return filepath_mp3
 
 
-def escrever_playlist(
-    m3u_path: str,
-    entradas: list[tuple[str, str, int | float, str]],
-    csv_file: str,
-    append: bool = False,
-) -> None:
-    os.makedirs(PLAYLISTS_DIR, exist_ok=True)
-    existing_paths: set[str] = set()
-    playlist_exists = os.path.isfile(m3u_path)
-    if append and playlist_exists:
-        try:
-            with open(m3u_path, "r", encoding="utf-8") as arquivo:
-                existing_paths = {
-                    linha.strip() for linha in arquivo
-                    if linha.strip() and not linha.lstrip().startswith("#")
-                }
-        except OSError as exc:
-            registrar_erro(m3u_path, str(exc), csv_file)
-            return
-
-    modo = "a" if append else "w"
-    try:
-        with open(m3u_path, modo, encoding="utf-8", newline="\n") as arquivo:
-            precisa_cabecalho = not append or not playlist_exists or os.path.getsize(m3u_path) == 0
-            if precisa_cabecalho:
-                arquivo.write("#EXTM3U\n")
-            for title, artist_names, duration, path in entradas:
-                if os.path.isabs(path):
-                    path = os.path.relpath(path, start=PLAYLISTS_DIR)
-                if append and path in existing_paths:
-                    continue
-                arquivo.write(f"#EXTINF:{duration:g},{artist_names} - {title}\n")
-                arquivo.write(f"{path}\n")
-                existing_paths.add(path)
-    except OSError as exc:
-        registrar_erro(m3u_path, str(exc), csv_file)
-        print(f"Falha gravando playlist {m3u_path}: {exc}")
-
-
-def progresso_csv(
-    estado: sqlite3.Connection,
-    csv_path: str,
-    assinatura: str,
-    next_row: int,
-    complete: bool = False,
-    total_rows: int = 0,
-) -> None:
-    estado.execute(
-        """INSERT INTO csv_progress (csv_path, signature, next_row, complete, total_rows)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(csv_path) DO UPDATE SET signature=excluded.signature,
-        next_row=excluded.next_row, complete=excluded.complete, total_rows=excluded.total_rows""",
-        (csv_path, assinatura, next_row, int(complete), total_rows),
-    )
-    estado.commit()
-
-
 def meta_do_youtube_salvo(meta: dict[str, Any], resultado: dict[str, Any]) -> dict[str, Any]:
     """Para identificar de novo sem consultar o YouTube: os dados do vídeo guardados no banco
     (título do vídeo, canal, créditos) no lugar do título/artista já resolvidos."""
@@ -1752,42 +1121,37 @@ def _processar_csv(
     playlist_name = os.path.splitext(os.path.basename(csv_file))[0]
     m3u_path = os.path.join(PLAYLISTS_DIR, f"{playlist_name}.m3u")
     playlist_entries: list[tuple[str, str, int | float, str]] = []
-    state_key = _chave_csv(csv_path)
-    assinatura = assinatura_csv(csv_path) if estado is not None else ""
+    assinatura = banco.assinatura_csv(csv_path) if estado is not None else ""
     start_row = 0
+    playlist_id = 0
 
     if estado is not None:
-        salvo = estado.execute(
-            "SELECT * FROM csv_progress WHERE csv_path = ?", (state_key,)
-        ).fetchone()
-        if reprocess or not salvo or salvo["signature"] != assinatura:
-            estado.execute("DELETE FROM playlist_items WHERE csv_path = ?", (state_key,))
-            progresso_csv(estado, state_key, assinatura, 0, False, 0)
+        # O banco guarda o caminho do CSV e o da M3U (não só o nome da playlist).
+        playlist = banco.playlist_do_csv(estado, csv_path, assinatura, m3u_path, M3U_EXPLICITA)
+        playlist_id, m3u_path = playlist["id"], playlist["m3u"]
+        if reprocess or playlist["signature"] != assinatura:
+            banco.limpar_itens(estado, playlist_id)
+            banco.salvar_progresso(estado, playlist_id, assinatura, 0, False, 0)
             start_row = 0
         else:
-            start_row = int(salvo["next_row"])
-            if salvo["complete"]:
-                itens_salvos = listar_itens_playlist(estado, state_key)
-                precisa_resolver_hibrido = bool(estado.execute(
-                    """SELECT 1 FROM playlist_items p
-                       LEFT JOIN metadata_resolution r ON r.video_key = p.video_key
-                       WHERE p.csv_path = ? AND r.video_key IS NULL LIMIT 1""",
-                    (state_key,),
-                ).fetchone())
+            start_row = playlist["next_row"]
+            if playlist["complete"]:
+                itens_salvos = banco.itens_da_playlist(estado, playlist_id)
+                precisa_resolver_hibrido = banco.falta_identificar(estado, playlist_id)
                 if (
                     all(os.path.isfile(item[3]) for item in itens_salvos)
                     and not precisa_resolver_hibrido
                 ):
                     print(f"CSV já concluído; usando cache local sem reler: {csv_file}")
-                    escrever_playlist(m3u_path, itens_salvos, csv_file, append)
+                    m3u.escrever_playlist(m3u_path, itens_salvos, append)
                     return True
                 if precisa_resolver_hibrido:
                     print(f"Identificando o artista de itens já baixados de {csv_file}")
                     start_row = 0
                 else:
                     print(f"Um arquivo do cache não existe; retomando o CSV: {csv_file}")
-                    estado.execute("DELETE FROM playlist_items WHERE csv_path = ?", (state_key,))
-                    progresso_csv(estado, state_key, assinatura, 0, False, 0)
+                    banco.limpar_itens(estado, playlist_id)
+                    banco.salvar_progresso(estado, playlist_id, assinatura, 0, False, 0)
                     start_row = 0
 
     try:
@@ -1817,31 +1181,32 @@ def _processar_csv(
                     url = row[ROW].strip()
                     if url.lower().startswith(("http://", "https://")):
                         video_key, video_id = obter_chave_video(url)
-                        registro = ler_video_cache(estado, video_key) if estado is not None else None
-                        if estado is not None and not estado.execute(
-                            "SELECT 1 FROM download_jobs WHERE video_key = ?", (video_key,)
-                        ).fetchone():
-                            registrar_job_download(
-                                estado, video_key, url, "PENDENTE", video_id=video_id
-                            )
-                            estado.commit()
+                        registro = banco.ler_faixa(estado, video_key) if estado is not None else None
+                        if estado is not None and registro is None:
+                            local = (indice_local or {}).get(video_id, "")
+                            if local and os.path.isfile(local) and restaurar_do_mp3(estado, video_key, url, local):
+                                # Banco recriado: a identificação guardada no próprio MP3 volta sem internet.
+                                registro = banco.ler_faixa(estado, video_key)
+                            else:
+                                banco.registrar_download(estado, video_key, url, banco.PENDENTE, video_id=video_id)
+                                estado.commit()
 
-                        if registro and registro["status"] == "failed" and not reprocess:
+                        if registro and registro["download_status"] == banco.ERRO and not reprocess:
                             print(f"Falha já registrada localmente; ignorando sem nova consulta: {url}")
                         else:
                             if (
                                 registro
-                                and registro["status"] == "complete"
-                                and registro["path"]
-                                and os.path.isfile(registro["path"])
+                                and registro["download_status"] == banco.CONCLUIDO
+                                and registro["audio_path"]
+                                and os.path.isfile(registro["audio_path"])
                             ):
                                 meta = meta_do_registro(registro)
-                                music_path = registro["path"]
+                                music_path = registro["audio_path"]
                                 dados_locais = metadados_de_arquivo_local(
                                     music_path, video_id
                                 ).get("local_metadata")
                                 resolucao_salva = (
-                                    carregar_resolucao(estado, video_key)
+                                    banco.carregar_resolucao(estado, video_key)
                                     if estado is not None else None
                                 )
                                 precisa_youtube = reprocess and not (
@@ -1873,8 +1238,9 @@ def _processar_csv(
                                 dados_locais = meta.get("local_metadata")
                                 sem_dados_youtube = True
                                 if estado is not None:
-                                    salvar_video_cache(
-                                        estado, video_key, url, "complete", meta, music_path
+                                    banco.registrar_download(
+                                        estado, video_key, url, banco.CONCLUIDO,
+                                        video_id=video_id, path=music_path, meta=meta,
                                     )
                             else:
                                 if registro and registro.get("title"):
@@ -1888,26 +1254,20 @@ def _processar_csv(
                                         bloqueado = True
                                         break
                                     if meta and estado is not None:
-                                        salvar_video_cache(estado, video_key, url, "metadata", meta)
-                                        registrar_job_download(
-                                            estado, video_key, url, "METADADOS",
-                                            video_id=meta.get("id") or video_id,
+                                        banco.registrar_download(
+                                            estado, video_key, url, banco.METADADOS,
+                                            video_id=meta.get("id") or video_id, meta=meta,
                                         )
-                                        _salvar_metadados_musica(estado, video_key, meta)
                                         estado.commit()
                                     elif estado is not None:
-                                        salvar_video_cache(
-                                            estado, video_key, url, "failed",
-                                            error="Não foi possível obter os metadados",
-                                        )
-                                        registrar_job_download(
-                                            estado, video_key, url, "ERRO", video_id=video_id,
+                                        banco.registrar_download(
+                                            estado, video_key, url, banco.ERRO, video_id=video_id,
                                             error="Não foi possível obter os metadados",
                                         )
 
                             if meta:
                                 salvo_hibrido = (
-                                    carregar_resolucao(estado, video_key)
+                                    banco.carregar_resolucao(estado, video_key)
                                     if estado is not None else None
                                 )
                                 tentar_novamente = bool(
@@ -1945,34 +1305,36 @@ def _processar_csv(
                                                 ARTISTAS.aprender(nome)
                                         aprender_artistas(estado, hybrid_result, "download")
                                     if estado is not None:
-                                        salvar_resolucao(estado, video_key, hybrid_result)
+                                        banco.salvar_resolucao(estado, video_key, hybrid_result)
                                         if hybrid_result.get("status") == NAO_CONFIRMADO \
                                                 and video_key not in FAIXAS_PARA_PERGUNTAR:
                                             FAIXAS_PARA_PERGUNTAR.append(video_key)
-                                if estado is not None and hybrid_result:
-                                    _salvar_metadados_musica(estado, video_key, hybrid_result)
 
                             if meta and music_path and hybrid_result:
                                 if artista_confiavel(hybrid_result):
-                                    music_path = mover_para_artista_principal(
+                                    novo_caminho = mover_para_artista_principal(
                                         music_path, meta.get("artists") or []
                                     )
+                                    if novo_caminho != music_path and estado is not None:
+                                        registrar_movimento(estado, video_key, music_path, novo_caminho)
+                                    music_path = novo_caminho
                                 aplicar_tags_hibridas(music_path, hybrid_result)
 
                             if (
                                 meta and hybrid_result
                                 and estado is not None and not music_path
                             ):
-                                salvar_video_cache(
-                                    estado, video_key, url, "metadata", meta
+                                banco.registrar_download(
+                                    estado, video_key, url, banco.METADADOS,
+                                    video_id=meta.get("id") or video_id,
                                 )
                                 estado.commit()
 
                             if meta and not music_path:
                                 try:
                                     if estado is not None:
-                                        registrar_job_download(
-                                            estado, video_key, url, "BAIXANDO",
+                                        banco.registrar_download(
+                                            estado, video_key, url, banco.BAIXANDO,
                                             video_id=meta.get("id") or video_id,
                                         )
                                         estado.commit()
@@ -1986,62 +1348,84 @@ def _processar_csv(
                                     break
 
                             if music_path and estado is not None and meta:
-                                salvar_video_cache(
-                                    estado, video_key, url, "complete", meta, music_path
-                                )
-                                registrar_job_download(
-                                    estado, video_key, url, "CONCLUIDO",
+                                # Inclui também a reutilização de um MP3 local que já existia.
+                                banco.registrar_download(
+                                    estado, video_key, url, banco.CONCLUIDO,
                                     video_id=meta.get("id") or video_id, path=music_path,
                                 )
                                 if hybrid_result:
-                                    salvar_resolucao(
+                                    banco.salvar_resolucao(
                                         estado, video_key, hybrid_result, music_path
                                     )
                             elif not music_path and estado is not None and meta:
-                                salvar_video_cache(
-                                    estado, video_key, url, "failed", meta,
-                                    error="Não foi possível baixar o áudio",
-                                )
-                                registrar_job_download(
-                                    estado, video_key, url, "ERRO",
+                                banco.registrar_download(
+                                    estado, video_key, url, banco.ERRO,
                                     video_id=meta.get("id") or video_id,
                                     error="Não foi possível baixar o áudio",
-                                )
-
-                            if music_path and estado is not None and meta:
-                                # Inclui também reutilização de um MP3 local existente.
-                                registrar_job_download(
-                                    estado, video_key, url, "CONCLUIDO",
-                                    video_id=meta.get("id") or video_id, path=music_path,
                                 )
 
                         if music_path and meta and ARTIST_LINKS:
                             for artista in meta["artists"]:
                                 criar_link_artista(music_path, artista)
                         if music_path and meta and estado is not None:
-                            salvar_item_playlist(
-                                estado, state_key, row_index, video_key, meta, music_path
-                            )
+                            banco.salvar_item(estado, playlist_id, row_index, video_key)
 
                 if estado is not None:
-                    progresso_csv(estado, state_key, assinatura, row_index + 1, False, total_rows)
+                    banco.salvar_progresso(estado, playlist_id, assinatura, row_index + 1, False, total_rows)
                 if estado is None and music_path and meta:
-                    relative_path = os.path.relpath(music_path, start=PLAYLISTS_DIR)
                     playlist_entries.append(
-                        (meta["title"], ", ".join(meta["artists"]), meta["duration"], relative_path)
+                        (meta["title"], ", ".join(meta["artists"]), meta["duration"], music_path)
                     )
 
             if estado is not None and not bloqueado:
-                progresso_csv(estado, state_key, assinatura, total_rows, True, total_rows)
+                banco.salvar_progresso(estado, playlist_id, assinatura, total_rows, True, total_rows)
     except (OSError, csv.Error, sqlite3.Error) as exc:
         registrar_erro(csv_path, str(exc), csv_file)
         print(f"Falha lendo/processando {csv_path}: {exc}")
         return True
 
     if estado is not None:
-        playlist_entries = listar_itens_playlist(estado, state_key)
-    escrever_playlist(m3u_path, playlist_entries, csv_file, append)
+        playlist_entries = banco.itens_da_playlist(estado, playlist_id)
+    m3u.escrever_playlist(m3u_path, playlist_entries, append)
     return not bloqueado
+
+
+def restaurar_do_mp3(estado: sqlite3.Connection, video_key: str, url: str, caminho: str,
+                     resultado: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Banco apagado/recriado: a identificação guardada no próprio MP3 (tag PLTUBE_DADOS)
+    volta para o banco sem consultar o YouTube nem o YouTube Music."""
+    if resultado is None:
+        resultado, _ = banco.ler_tags_pltube(caminho)
+    video_id = video_key.partition(":")[2]
+    if not resultado or str(resultado.get("video_id") or (resultado.get("metadata") or {}).get("id") or "") != video_id:
+        return None
+    banco.registrar_download(estado, video_key, url, banco.CONCLUIDO, video_id=video_id, path=caminho)
+    banco.salvar_resolucao(estado, video_key, resultado, caminho)
+    v("SQL", f"{video_key}: identificação recuperada do próprio MP3 (sem internet)")
+    return resultado
+
+
+def restaurar_faixa_local(estado: sqlite3.Connection, video_key: str, url: str, caminho: str) -> dict[str, Any]:
+    """MP3 sem os dados guardados: identifica pelas tags e pela pasta, sem internet."""
+    video_id = video_key.partition(":")[2]
+    meta = metadados_de_arquivo_local(caminho, video_id)
+    banco.registrar_download(estado, video_key, url, banco.CONCLUIDO, video_id=video_id, path=caminho, meta=meta)
+    _, resultado = resolver_meta_hibrido(meta, dados_locais=meta.get("local_metadata"),
+                                         sem_dados_youtube=True, estado=estado)
+    if resultado.get("status") == CONFIRMADO:
+        aprender_artistas(estado, resultado, "download")
+    banco.salvar_resolucao(estado, video_key, resultado, caminho)
+    return resultado
+
+
+def registrar_movimento(estado: sqlite3.Connection, video_key: str, antigo: str, novo: str,
+                        extinf: str | None = None) -> dict[str, int]:
+    """O MP3 mudou de lugar: o caminho muda num lugar só do banco e, nas M3Us, só a linha
+    desta música (a ordem e o resto ficam como estão)."""
+    banco.mudar_caminho(estado, video_key, novo)
+    estado.commit()
+    return m3u.trocar(m3u.arquivos(banco.pastas_m3u(estado, [PLAYLISTS_DIR])),
+                      {m3u.chave(antigo): (novo, extinf)})
 
 
 def perguntar_faltando(estado: sqlite3.Connection, args: argparse.Namespace) -> None:
@@ -2051,7 +1435,7 @@ def perguntar_faltando(estado: sqlite3.Connection, args: argparse.Namespace) -> 
         return
     chaves = {
         k for k in FAIXAS_PARA_PERGUNTAR
-        if (estado.execute("SELECT status FROM music.metadata_resolution WHERE video_key = ?", (k,))
+        if (estado.execute("SELECT metadata_status FROM music_tracks WHERE video_key = ?", (k,))
             .fetchone() or [""])[0] == NAO_CONFIRMADO
     }
     if not chaves:
@@ -2073,12 +1457,25 @@ def perguntar_faltando(estado: sqlite3.Connection, args: argparse.Namespace) -> 
     review.responder(estado, opcoes)
 
 
+def abrir_banco(args: argparse.Namespace) -> sqlite3.Connection:
+    """Abre sql/biblioteca.sqlite3 (convertendo os bancos antigos na primeira vez)."""
+    caminho = getattr(args, "db", None) or banco.ARQUIVO_PADRAO
+    if not os.path.isabs(caminho):
+        caminho = os.path.join(WORK_DIR, caminho)
+    legado = getattr(args, "legacy_state_file", "") or ""
+    if legado and not os.path.isabs(legado):
+        # O banco antigo costumava ficar junto dos CSVs; procura nos dois lugares.
+        candidatos = [os.path.join(WORK_DIR, legado), os.path.join(BASE_DIR, legado)]
+        legado = next((c for c in candidatos if os.path.isfile(c)), candidatos[0])
+    antigos = [os.path.join(WORK_DIR, c) if c and not os.path.isabs(c) else (c or "")
+               for c in (getattr(args, "downloads_db", None), getattr(args, "metadata_db", None))]
+    return banco.abrir(caminho, artistas_db=ARTISTAS_DB, antigos=antigos, legado=legado, pasta_csvs=BASE_DIR)
+
+
 def executar(args: argparse.Namespace) -> int:
     """Executa o downloader a partir de argumentos já interpretados (usado por plpython.py)."""
-    global YTMUSIC, ARTISTAS
+    global YTMUSIC, ARTISTAS, SONGS_DIR, PLAYLISTS_DIR
     verificar_diretorios(args)
-    YTMUSIC = identificar_musica.ClienteYTMusic()
-    criar_diretorios()
 
     if args.lista:
         csvs = [args.lista] if isinstance(args.lista, str) else list(args.lista)
@@ -2089,30 +1486,28 @@ def executar(args: argparse.Namespace) -> int:
         print(f"Nenhum arquivo .csv encontrado em: {BASE_DIR}")
         return 0
 
-    state_path = args.state_file
-    if not os.path.isabs(state_path):
-        state_path = os.path.join(WORK_DIR, state_path)
-    metadata_path = args.metadata_db
-    if not os.path.isabs(metadata_path):
-        metadata_path = os.path.join(WORK_DIR, metadata_path)
-    legacy_path = args.legacy_state_file
-    if legacy_path and not os.path.isabs(legacy_path):
-        # O banco antigo costumava ficar junto dos CSVs; procura nos dois lugares.
-        candidatos = [os.path.join(WORK_DIR, legacy_path), os.path.join(BASE_DIR, legacy_path)]
-        legacy_path = next((c for c in candidatos if os.path.isfile(c)), candidatos[0])
     try:
-        estado = abrir_banco_estado(state_path, metadata_path)
-        migracao = migrar_banco_legado(estado, legacy_path) if legacy_path else {}
-        if any(migracao.values()):
-            print(
-                "Banco antigo migrado sem apagá-lo: "
-                f"{migracao['downloads']} vídeo(s), "
-                f"{migracao['playlists']} item(ns) de playlist, "
-                f"{migracao['metadados']} resolução(ões)."
-            )
-    except (sqlite3.Error, OSError, ValueError) as exc:
-        print(f"Não foi possível abrir o banco de progresso {state_path}: {exc}")
+        estado = abrir_banco(args)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
+        print(f"Não foi possível abrir o banco: {exc}")
         return 1
+    # Pastas: a da opção (-s/-p), senão a guardada no banco, senão ./songs e ./playlists.
+    SONGS_DIR = banco.escolher_pasta(estado, "musicas", args.songs_dir, os.path.join(WORK_DIR, "songs"))
+    PLAYLISTS_DIR = banco.escolher_pasta(estado, "playlists", args.playlist_dir, os.path.join(WORK_DIR, "playlists"))
+    indice_local = indexar_musicas_locais()
+    # MP3 que mudaram de lugar por fora (pasta renomeada, songs1 → songs): acerta banco e M3Us.
+    reparo = banco.reparar_caminhos(estado, SONGS_DIR, banco.pastas_m3u(estado, [PLAYLISTS_DIR]), indice=indice_local)
+    if reparo["banco"]:
+        print(banco.texto_do_reparo(reparo))
+    aviso = "" if args.songs_dir else banco.biblioteca_sumiu(estado, SONGS_DIR)
+    if aviso:
+        # Pasta renomeada/movida por fora ou disco externo desconectado: baixar agora
+        # refaria todos os downloads. Para e explica em vez de baixar.
+        print(aviso)
+        estado.close()
+        return 1
+    criar_diretorios()
+    YTMUSIC = identificar_musica.ClienteYTMusic()
 
     if COOKIES_YTDLP:
         origem = COOKIES_YTDLP.get("cookiefile") or "navegador " + COOKIES_YTDLP["cookiesfrombrowser"][0]
@@ -2126,7 +1521,6 @@ def executar(args: argparse.Namespace) -> int:
     if getattr(args, "progresso", False):
         progresso.iniciar(sum(contar_linhas_csv(c) for c in csvs))
     try:
-        indice_local = indexar_musicas_locais()
         for csv_file in csvs:
             print(f"Processando arquivo: {csv_file}")
             continuar = processar_csv(
@@ -2150,11 +1544,12 @@ def executar(args: argparse.Namespace) -> int:
         progresso.encerrar()
         try:
             total_pendentes = estado.execute(
-                "SELECT COUNT(*) FROM metadata_resolution WHERE status = 'NAO_CONFIRMADO'"
+                "SELECT COUNT(*) FROM music_tracks WHERE metadata_status = 'NAO_CONFIRMADO'"
             ).fetchone()[0]
             if total_pendentes:
-                print(f"{total_pendentes} faixa(s) com artista NAO_CONFIRMADO: confira em "
-                      "sql/musicas.sqlite3 (tabela music_tracks) e troque para CONFIRMADO")
+                arquivo = os.path.relpath(next(l[2] for l in estado.execute("PRAGMA database_list") if l[1] == "main"))
+                print(f"{total_pendentes} faixa(s) com artista NAO_CONFIRMADO: confira com plpython.py review "
+                      f"ou em {arquivo} (tabela music_tracks) e troque para CONFIRMADO")
         except sqlite3.Error as exc:
             print(f"Não foi possível contar as faixas para conferir: {exc}")
         estado.close()

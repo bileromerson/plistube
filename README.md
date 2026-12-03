@@ -10,6 +10,15 @@ Baixa músicas de playlists do YouTube em MP3, procura o artista no banco de art
 
 O YouTube muda com frequência; mantenha o yt-dlp atualizado com `pip install -U yt-dlp`.
 
+### Atualizando da versão 2
+
+1. Por garantia, copie a pasta `sql/` para outro lugar (o programa também guarda os bancos antigos em `sql/backup/`).
+2. Atualize o código (`git pull`). Se você copiou os arquivos à mão, apague da pasta principal os `.py` antigos (menos o `plpython.py`) e a pasta `comandos/`: agora eles ficam em `scripts/`.
+3. Rode `python plpython.py db` na pasta da sua biblioteca: o banco é convertido sozinho, sem internet e sem baixar nada, e a situação aparece em seguida.
+4. Rode `python plpython.py db backup -y` uma vez: a identificação de cada música passa a ficar também dentro do MP3.
+
+Depois disso, não rode uma versão antiga na mesma pasta: ela não lê o banco novo. Veja o que mudou em [CHANGELOG.md](CHANGELOG.md).
+
 ## Começo rápido
 
 ```bash
@@ -19,6 +28,7 @@ python plpython.py help download                    # todas as opções de um co
 python plpython.py download -c csvs -P              # baixa todos os CSVs da pasta csvs/, com barra de progresso
 python plpython.py review --answer                  # corrige as NAO_CONFIRMADO uma por uma
 python plpython.py update -c csvs                   # depois: tenta de novo falhas e pendências
+python plpython.py db                              # pastas e banco: situação
 ```
 
 O comando vem sempre primeiro, depois as opções dele. Sem um comando, nada é executado.
@@ -27,15 +37,15 @@ O comando vem sempre primeiro, depois as opções dele. Sem um comando, nada é 
 
 | Atalho | Parâmetro | Comandos |
 |---|---|---|
-| `-c` | `--csvfile` | download, update, playlist, sync |
-| `-s` / `-p` | `--songs-dir` / `--playlist-dir` | download, update, review, artists, sync |
+| `-c` | `--csvfile` | download, update, playlist, sync, db |
+| `-s` / `-p` | `--songs-dir` / `--playlist-dir` | download, update, review, artists, sync, db |
 | `-P` | `--progress` | download, update |
 | `-v` / `-vv` / `-vvv` | `--verbose` | todos |
 | `-w` | `--wait-on-limit` | download, update |
 | `-r` | `--retry` | download |
 | `-b` / `-k` | `--cookies-from-browser` / `--cookies` | download, update, playlist |
 | `-a` | `--answer` (review) / `--append` (download, update) | |
-| `-y` | `--default-ok` (review) / `--apply` (artists fix, sync) | |
+| `-y` | `--default-ok` (review) / `--apply` (artists fix, sync, db) | |
 | `-A` | `--all-fields` | review |
 | `-x` | `--skip` | review, download, update (com `--ask`) |
 | `-i` | `--ask` | download, update |
@@ -60,14 +70,18 @@ Os arquivos são criados **na pasta de onde você roda o comando**, não na past
 ```
 pasta onde você rodou/
 ├── csvs/                    ← só lida (é o que -c/--csvfile indica)
-├── songs/<artista>/…mp3     ← MP3 no artista principal; atalhos nos secundários (-s muda o nome)
-├── playlists/*.m3u          ← uma por CSV ou por playlist do Spotify (-p muda)
-├── sql/                     ← downloads.sqlite3 (progresso), musicas.sqlite3 (metadados),
-│                              artistas.sqlite3 (nomes e variações) e m3u_backup/
+├── songs/<artista>/…mp3     ← MP3 no artista principal; atalhos nos secundários
+├── playlists/*.m3u          ← uma por CSV ou por playlist do Spotify
+├── sql/                     ← biblioteca.sqlite3 (músicas, playlists e progresso),
+│                              artistas.sqlite3 (nomes e variações), m3u_backup/ e backup/
 ├── spotify.csv              ← suas playlists do Spotify (comando spotify)
 ├── nao_baixadas.csv         ← o que o sync achou que falta baixar
 └── Logs.txt                 ← erros
 ```
+
+As pastas de músicas e de M3Us ficam guardadas no banco: `-s`/`-p` só são precisos na
+primeira vez. Para trocar de pasta depois (renomear `songs1` para `songs`, por exemplo), use
+[`db move`](#pastas-e-banco-db), que acerta o banco, as M3Us e os atalhos.
 
 ## Comandos
 
@@ -80,6 +94,7 @@ pasta onde você rodou/
 | `spotify` | lê suas playlists do Spotify e salva as músicas em `spotify.csv` (não baixa nada) |
 | `sync` | compara o `spotify.csv` com o que já foi baixado, acerta as M3Us e lista o que falta (simula sem `-y`) |
 | `artists` | banco de artistas: nome certo, variações e correção das músicas com o nome errado (simula sem `-y`) |
+| `db` | pastas e banco SQL: situação, trocar uma pasta de lugar ou de nome, guardar a identificação nos MP3 e recriar o banco sem internet (simula sem `-y`) |
 
 ```bash
 # playlist
@@ -111,6 +126,11 @@ python plpython.py sync -y                                # acerta as M3Us e sal
 python plpython.py artists                                # lista artistas e variações
 python plpython.py artists alias "AC/DC" "ACDC"           # ACDC passa a ser AC/DC
 python plpython.py artists fix -y                         # corrige as músicas com o nome errado
+
+# pastas e banco
+python plpython.py db                                     # situação: banco, pastas, playlists
+python plpython.py db move songs1 songs -y                # renomeia a pasta e acerta banco e M3Us
+python plpython.py db create -y                           # recria o banco pelos MP3 e CSVs, sem internet
 ```
 
 O `spotify` precisa de um app seu no Spotify; veja [Spotify → M3U](#spotify--m3u).
@@ -150,9 +170,9 @@ O login fica salvo em `~/.cache/pltube/spotify_login.json` e é renovado sozinho
 - A música é reconhecida pelo ISRC. Sem ISRC, pelo título com artista compatível, ignorando o que não muda a música ("- Remastered 2011", "(feat. …)", "(Radio Edit)"). Se ainda não achar, por um título quase igual do mesmo artista e com duração parecida. Remix, ao vivo, acústico e "Taylor's Version" contam como outra música.
 - `?` **conferir**: a música não casou com certeza, mas parece ser uma que já estava na M3U. Ela fica na M3U e aparece para você conferir; corrigindo os dados dela com o `review`, ela passa a casar.
 - As que não estão baixadas vão para `nao_baixadas.csv`, uma linha por música, com as playlists em que aparece, o link do Spotify, um link de busca no YouTube Music e uma dica quando você tem outra versão ou outra música com o mesmo título.
-- Sem `-y`, só mostra. Com `-y`, grava e guarda as M3Us antigas em `sql/m3u_backup/`.
+- Sem `-y`, só mostra. Com `-y`, grava e guarda as M3Us antigas em `sql/m3u_backup/`. O banco passa a guardar onde fica a M3U de cada playlist do Spotify.
 
-O `download`, o `update` e o `review` regravam as M3Us a partir dos CSVs do YouTube. Por isso, rode o `sync` depois deles.
+O `download` e o `update` regravam as M3Us a partir dos CSVs do YouTube. Por isso, rode o `sync` depois deles. O `review` e o `artists fix` não regravam a playlist inteira: mudam só as linhas da música corrigida, então não desfazem o que o `sync` fez.
 
 ## Como a música é identificada
 
@@ -186,7 +206,7 @@ Canal de re-upload/curadoria ("Lyrics", "Records", "Music"…) só vale como art
 
 ### Conferir no SQL
 
-Abra `sql/musicas.sqlite3` (no DB Browser for SQLite, por exemplo, ou com `sqlite3`):
+Abra `sql/biblioteca.sqlite3` (no DB Browser for SQLite, por exemplo, ou com `sqlite3`). Todas as tabelas e colunas estão em [docs/BANCO.md](docs/BANCO.md).
 
 ```sql
 -- o que falta conferir
@@ -225,6 +245,38 @@ python plpython.py artists similar                           # nomes parecidos q
 python plpython.py artists fix                               # o que mudaria nas músicas
 python plpython.py artists fix -y                            # corrige
 ```
+
+## Pastas e banco: `db`
+
+O banco é um arquivo só, `sql/biblioteca.sqlite3`, com cada dado guardado uma vez: uma linha por
+música (download, caminho do MP3, título, artistas, conferência e a identificação completa) e uma
+linha por playlist (com o **caminho** do CSV e da M3U, não só o nome). Os bancos da versão 2
+(`downloads.sqlite3` e `musicas.sqlite3`) são convertidos sozinhos na primeira vez, sem internet e
+sem baixar nada; os antigos ficam em `sql/backup/`. Detalhes em [docs/BANCO.md](docs/BANCO.md).
+
+```bash
+python plpython.py db                          # banco, pastas, playlists e o que está errado
+python plpython.py db move songs1 songs        # mostra o que muda ao renomear a pasta
+python plpython.py db move songs1 songs -y     # renomeia e acerta banco, M3Us e atalhos
+python plpython.py db move playlists m3u -y    # a pasta das M3Us passa a ser m3u/
+python plpython.py db fix -y                   # mexeu nas pastas por fora: acerta banco e M3Us
+python plpython.py db backup -y                # guarda a identificação dentro de cada MP3
+python plpython.py db create -y                # recria o banco pelos MP3 e CSVs, sem internet
+```
+
+- **Trocar pasta de lugar ou de nome** (`db move`): vale para a pasta das músicas, das M3Us, dos
+  CSVs, a pasta de um artista ou um MP3. O caminho muda no banco, nas M3Us (só as linhas
+  afetadas, com cópia em `sql/m3u_backup/`) e nos atalhos dos artistas secundários; a pasta nova
+  passa a ser a padrão. Já renomeou pelo Explorer? Rode o mesmo comando: ele vê que a pasta já
+  mudou e só acerta as referências.
+- **Pasta sumiu?** Se nenhum MP3 baixado for achado (pasta renomeada por fora, disco externo
+  desconectado), o `download` e o `update` param e explicam o que fazer, em vez de baixar tudo de
+  novo. MP3 que mudaram de lugar dentro da pasta de músicas são achados pelo `[ID do vídeo]` no
+  nome e acertados sozinhos.
+- **Apagar e recriar o banco sem perder nada**: toda vez que o programa grava as tags de um MP3,
+  ele guarda junto a identificação completa (tag `PLTUBE_DADOS`). Rode `db backup -y` uma vez para
+  gravar nos MP3 que ainda não têm; depois `db create -y` recria o banco só com os MP3 e os CSVs,
+  sem consultar o YouTube. O banco anterior vai para `sql/backup/`.
 
 ## Conferir e corrigir
 
@@ -284,8 +336,8 @@ O que está errado:
 - **Só os campos com problema (⚠) são perguntados.** Cada sinal aponta um campo: "artista parece…" → artistas; "título com sobras…"/"título contém…" → título; "invertidos", "artista incerto" e "vídeo longo" → título e artistas. Os demais aparecem com ✓. Use `--all-fields` para perguntar todos.
 - **`--skip CAMPO`** (`-x`): não pergunta nem altera esse campo (`title`, `artists`, `album` ou `isrc`; vários: `--skip album isrc`). Ele continua pendente, então a faixa não sai da lista por causa dele, e as faixas que só têm problema nele nem aparecem. `--skip album` também ignora a capa.
 - **Com `--default-ok`:** o que ficar em branco é aceito. Se o YouTube Music tiver uma sugestão para o campo, usa a dela. Se ninguém tiver, vira `Unknown`.
-- **Cada resposta é gravada na hora**: tags do MP3 (com backup), banco e M3Us. Se o artista principal mudar, o MP3 vai para a pasta do novo artista, com atalhos para os secundários; quando a faixa sai da lista, sai também de `_observar/`. O `update` não desfaz correções manuais.
-- Use `-s`/`-p` se as suas pastas de músicas/playlists não forem `./songs` e `./playlists`.
+- **Cada resposta é gravada na hora**: tags do MP3 (com backup), banco e M3Us. Se o artista principal mudar, o MP3 vai para a pasta do novo artista, com atalhos para os secundários; quando a faixa sai da lista, sai também de `_observar/`. Nas M3Us, só as linhas daquela música mudam (caminho e `#EXTINF`), em todas as playlists em que ela aparece. O `update` não desfaz correções manuais.
+- As pastas de músicas e de M3Us vêm do banco; `-s`/`-p` só mudam a pasta naquela execução.
 
 ### Outras formas
 
@@ -301,7 +353,7 @@ python plpython.py review --export conferir.csv # abre no Excel/LibreOffice
 python plpython.py review --sql "SELECT title, album FROM music_tracks"   # SQL somente leitura
 ```
 
-Rode na mesma pasta onde rodou o download, porque ele lê `./sql/`. Para corrigir título ou artista, use `review --answer`.
+Rode na mesma pasta onde rodou o download, porque ele lê `./sql/biblioteca.sqlite3`. Para corrigir título ou artista, use `review --answer`.
 
 Ou direto no SQL: veja [Conferir no SQL](#conferir-no-sql).
 
@@ -377,27 +429,32 @@ Exemplo de `-v`:
 ## Estrutura do código
 
 ```
-plpython.py              ← único ponto de entrada: mostra o menu e encaminha cada comando
-comandos/                ← um arquivo por comando: opções, ajuda e exemplos
-├── playlist.py  download.py  update.py  review.py  artists.py  spotify.py  sync.py
-└── _comum.py            ← opções compartilhadas (pastas, bancos, conta, -v)
-pltube.py                ← motor do download: YouTube, pastas, M3U, SQL, tags e capa
-identificar_musica.py    ← identificação: código do vídeo, pastas/banco de artistas, busca no YouTube Music
-textos.py                ← regras de nomes e títulos (vários artistas, pedaços do título)
-banco_artistas.py        ← banco de artistas (nome certo e variações)
-aplicar_metadados.py     ← grava uma correção: tags, banco, pasta e M3U
-correcoes_artistas.py    ← correções de artista que valem para outras faixas (review --apply)
-spotify_conta.py         ← login no Spotify e leitura das playlists → spotify.csv
-sincronizar_playlists.py ← spotify.csv × biblioteca → M3Us e nao_baixadas.csv
-progresso.py  verbose.py ← barra -P e modo -v
+plpython.py                  ← o programa: único arquivo que se executa (menu + comandos)
+scripts/                     ← o resto do programa, usado pelo plpython.py
+├── comandos/                ← um arquivo por comando: opções, ajuda e exemplos
+│   ├── playlist.py  download.py  update.py  review.py  artists.py  spotify.py  sync.py  db.py
+│   └── _comum.py            ← opções compartilhadas (pastas, banco, conta, -v)
+├── pltube.py                ← motor do download: YouTube, pastas, tags e capa
+├── banco.py                 ← banco SQLite: tabelas, conversão da versão 2, caminhos e reparo
+├── m3u.py                   ← M3U: grava sem perder nada e corrige só as linhas afetadas
+├── identificar_musica.py    ← identificação: código do vídeo, pastas/banco de artistas, YouTube Music
+├── textos.py                ← regras de nomes e títulos (vários artistas, pedaços do título)
+├── banco_artistas.py        ← banco de artistas (nome certo e variações)
+├── aplicar_metadados.py     ← grava uma correção: tags, banco, pasta e M3U
+├── correcoes_artistas.py    ← correções de artista que valem para outras faixas (review --apply)
+├── spotify_conta.py         ← login no Spotify e leitura das playlists → spotify.csv
+├── sincronizar_playlists.py ← spotify.csv × biblioteca → M3Us e nao_baixadas.csv
+└── progresso.py  verbose.py ← barra -P e modo -v
+docs/BANCO.md                ← o banco SQLite: tabelas, conversão e consultas
+tests/                       ← testes
+CHANGELOG.md                 ← o que mudou em cada versão
 ```
 
-Só o `plpython.py` é executável; os outros arquivos são usados por ele. Para criar um comando novo, basta um arquivo em `comandos/` e acrescentar o nome em `comandos/__init__.py`.
+Só o `plpython.py` é executável; os outros arquivos são usados por ele. Para criar um comando novo, basta um arquivo em `scripts/comandos/` e acrescentar o nome em `scripts/comandos/__init__.py`. `python plpython.py --version` mostra a versão.
 
 Testes: `python -m unittest discover -s tests -v`.
 
 A lista abaixo contém apenas itens ainda não disponíveis.
 
 - [ ] **Catálogo global da biblioteca:** indexar todos os arquivos locais, seus caminhos, fontes, tags e relações com playlists; permitir filtros como `unknown` e `*` para localizar pendências ou revisar o catálogo completo.
-- [ ] **Backup portátil de metadados:** criar e restaurar um catálogo SQLite com URLs, metadados e referências dos arquivos, sem exigir que os MP3s estejam conectados para consultar o catálogo. Esse backup não conterá o áudio.
 - [ ] **Baixar o que falta do Spotify:** procurar no YouTube as músicas de `nao_baixadas.csv` e baixá-las sozinho. Hoje o `sync` lista as que faltam, com um link de busca para cada uma.

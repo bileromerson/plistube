@@ -32,15 +32,67 @@ def opcoes_pastas(p: argparse.ArgumentParser) -> None:
                    help="pasta das M3Us (padrão: ./playlists)")
 
 
+BANCO_PADRAO = os.path.join("sql", "biblioteca.sqlite3")
+
+
 def opcoes_bancos(p: argparse.ArgumentParser) -> argparse._ArgumentGroup:
-    g = p.add_argument_group("bancos SQLite (avançado)")
-    g.add_argument("--downloads-db", default=os.path.join("sql", "downloads.sqlite3"), metavar="ARQ",
-                   help="fila/progresso de downloads (padrão: ./sql/downloads.sqlite3)")
-    g.add_argument("--metadata-db", default=os.path.join("sql", "musicas.sqlite3"), metavar="ARQ",
-                   help="metadados das faixas (padrão: ./sql/musicas.sqlite3)")
+    g = p.add_argument_group("banco SQLite (avançado)")
+    g.add_argument("--db", default=BANCO_PADRAO, metavar="ARQ",
+                   help="banco da biblioteca: músicas, playlists e progresso (padrão: ./sql/biblioteca.sqlite3)")
     g.add_argument("--artists-db", dest="artists_db", metavar="ARQ",
-                   help="banco de artistas e variações (padrão: artistas.sqlite3 na pasta do --metadata-db)")
+                   help="banco de artistas e variações (padrão: artistas.sqlite3 na pasta do --db)")
+    # Formato antigo (até a versão 2): só para converter bancos que não estavam em ./sql/.
+    g.add_argument("--downloads-db", default=None, help=argparse.SUPPRESS)
+    g.add_argument("--metadata-db", default=None, help=argparse.SUPPRESS)
     return g
+
+
+def caminho_do_banco(args: argparse.Namespace) -> str:
+    caminho = getattr(args, "db", None) or BANCO_PADRAO
+    return caminho if os.path.isabs(caminho) else os.path.join(os.getcwd(), caminho)
+
+
+def abrir_banco(args: argparse.Namespace, *, exigir: bool = True):
+    """Abre o banco da biblioteca (convertendo os antigos na primeira vez).
+
+    Com `exigir`, avisa em vez de criar um banco vazio quando não há nenhum (nem antigo)."""
+    import banco
+    import pltube
+
+    caminho = caminho_do_banco(args)
+    antigos = [os.path.abspath(c) if c else "" for c in (getattr(args, "downloads_db", None),
+                                                          getattr(args, "metadata_db", None))]
+    if exigir and not os.path.isfile(caminho) and not banco.encontrar_bancos_antigos(caminho, antigos):
+        raise FileNotFoundError(
+            f"banco não encontrado: {caminho}\n"
+            "Rode o comando na mesma pasta onde rodou o download, ou use --db. Para criar o banco "
+            "a partir dos MP3 e CSVs que já existem (sem internet): plpython.py db create -y")
+    if getattr(args, "artists_db", None):
+        pltube.ARTISTAS_DB = os.path.abspath(args.artists_db)
+    return banco.abrir(caminho, artistas_db=pltube.ARTISTAS_DB, antigos=antigos)
+
+
+def pastas_da_biblioteca(conexao, args: argparse.Namespace) -> tuple[str, str]:
+    """Pasta das músicas e das M3Us: a da opção (-s/-p), senão a guardada no banco
+    (que o `db move` troca), senão ./songs e ./playlists. Também ajusta o pltube."""
+    import banco
+    import pltube
+
+    musicas = banco.escolher_pasta(conexao, "musicas", getattr(args, "songs_dir", None), "songs")
+    playlists = banco.escolher_pasta(conexao, "playlists", getattr(args, "playlist_dir", None), "playlists")
+    args.songs_dir, args.playlist_dir = musicas, playlists
+    pltube.SONGS_DIR, pltube.PLAYLISTS_DIR = musicas, playlists
+    pltube.LOG_FILE = os.path.join(os.getcwd(), "Logs.txt")
+    return musicas, playlists
+
+
+def reparar_caminhos(conexao, args: argparse.Namespace) -> None:
+    """Acerta banco e M3Us se MP3 mudaram de lugar por fora (pasta renomeada etc.)."""
+    import banco
+
+    relatorio = banco.reparar_caminhos(conexao, args.songs_dir, banco.pastas_m3u(conexao, [args.playlist_dir]))
+    if relatorio["banco"]:
+        print(banco.texto_do_reparo(relatorio))
 
 
 NAVEGADORES = ("firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi", "whale", "safari")

@@ -1,17 +1,19 @@
-"""plpython.py: o menu central do projeto.
+"""plpython.py: o programa principal (o único arquivo que se executa).
 
 Este arquivo não baixa nem altera nada. Ele só mostra os comandos disponíveis
-e encaminha cada um para o seu próprio arquivo na pasta `comandos/`:
+e encaminha cada um para o seu próprio arquivo em `scripts/comandos/`:
 
-  plpython.py playlist ...  ->  comandos/playlist.py
-  plpython.py download ...  ->  comandos/download.py
-  plpython.py update ...    ->  comandos/update.py
-  plpython.py review ...    ->  comandos/review.py
-  plpython.py artists ...   ->  comandos/artists.py
-  plpython.py spotify ...   ->  comandos/spotify.py
-  plpython.py sync ...      ->  comandos/sync.py
+  plpython.py playlist ...  ->  scripts/comandos/playlist.py
+  plpython.py download ...  ->  scripts/comandos/download.py
+  plpython.py update ...    ->  scripts/comandos/update.py
+  plpython.py review ...    ->  scripts/comandos/review.py
+  plpython.py artists ...   ->  scripts/comandos/artists.py
+  plpython.py spotify ...   ->  scripts/comandos/spotify.py
+  plpython.py sync ...      ->  scripts/comandos/sync.py
+  plpython.py db ...        ->  scripts/comandos/db.py   (pastas e banco SQL)
 
 Todas as opções, validações e a ajuda de cada comando ficam no arquivo dele.
+O resto do programa (download, identificação, banco, M3U) fica em `scripts/`.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+
+VERSAO = "3.0.0"
 
 # Permite rodar `python /qualquer/caminho/plpython.py` de qualquer pasta.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
@@ -65,8 +69,11 @@ def mostrar_menu(arquivo=None) -> None:
         "  python plpython.py update -c ./csvs --wait-on-limit",
         "  python plpython.py review --answer",
         "  python plpython.py spotify && python plpython.py sync -y",
+        "  python plpython.py db                      # pastas e banco: situação",
+        "  python plpython.py db move songs1 songs    # troca a pasta e acerta banco e M3Us",
         "",
         "Os arquivos (songs/, playlists/, sql/) são criados na pasta de onde você roda o comando.",
+        f"plpython {VERSAO} · plpython.py --version",
     ]
     print("\n".join(linhas), file=arquivo or sys.stdout)
 
@@ -75,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     comandos = _mapa_comandos()
 
+    if argv and argv[0] in ("--version", "-V", "version", "versao"):
+        print(f"plpython {VERSAO}")
+        return 0
     if not argv or argv[0] in ("help", "ajuda", "-h", "--help"):
         if len(argv) > 1 and argv[1] in comandos:
             return _carregar(comandos[argv[1]]).main(["-h"])

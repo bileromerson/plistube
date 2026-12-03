@@ -16,9 +16,10 @@ Como uma música do Spotify é reconhecida na biblioteca, nesta ordem:
      Remix, ao vivo, acústico, "Taylor's Version" etc. contam como outra música;
   3. título quase igual, do mesmo artista, com duração parecida.
 
-A biblioteca vem do banco do download (só leitura) e, para MP3 que não estão
+A biblioteca vem do banco (sql/biblioteca.sqlite3) e, para MP3 que não estão
 no banco, das tags ou do nome da pasta e do arquivo. Simula por padrão; com -y
-grava as M3Us, guardando antes as antigas em sql/m3u_backup/.
+grava as M3Us, guardando antes as antigas em sql/m3u_backup/, e o banco passa a
+guardar o caminho da M3U de cada playlist do Spotify.
 """
 
 from __future__ import annotations
@@ -33,16 +34,14 @@ import sys
 import tempfile
 import time
 import urllib.parse
-import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import textos as rm
-from spotify_conta import caminho_curto, chave_nome, extrair_playlist_id, ler_csv, numero, qtd
+from spotify_conta import caminho_curto, chave_nome, extrair_playlist_id, ler_csv, qtd
 from verbose import colorir, v, vv
 
-ARQUIVO_FALTANDO = "nao_baixadas.csv"
 COLUNAS_FALTANDO = ("status", "playlists", "artists", "title", "album", "isrc",
                     "spotify_url", "youtube_music", "obs")
 MOSTRAR = 10                 # itens listados por playlist (com -v: todos)
@@ -228,10 +227,6 @@ class Plano:
 
 # --- Biblioteca ---------------------------------------------------------------
 
-def _uri_leitura(caminho: str) -> str:
-    return "file:" + urllib.request.pathname2url(os.path.abspath(caminho)) + "?mode=ro"
-
-
 def _lista(valor: Any) -> list[str]:
     try:
         dados = json.loads(valor or "[]")
@@ -240,41 +235,17 @@ def _lista(valor: Any) -> list[str]:
     return [str(x).strip() for x in dados if str(x).strip()] if isinstance(dados, list) else []
 
 
-def ler_banco(downloads_db: str, metadata_db: str) -> list[sqlite3.Row]:
-    """Faixas do banco do download, sem gravar nada nele."""
-    if not os.path.isfile(downloads_db):
+def ler_banco(conexao: sqlite3.Connection | None) -> list[sqlite3.Row]:
+    """As músicas baixadas do banco (uma linha por música, sem gravar nada)."""
+    if conexao is None:
         return []
-    tem_metadados = os.path.isfile(metadata_db)
-    if tem_metadados:
-        consulta = """
-            SELECT c.path AS caminho1, r.audio_path AS caminho2,
-                   COALESCE(NULLIF(t.title, ''), c.title) AS titulo,
-                   CASE WHEN COALESCE(t.artists_json, '[]') NOT IN ('', '[]')
-                        THEN t.artists_json ELSE c.artists_json END AS artistas,
-                   COALESCE(t.album, '') AS album, COALESCE(t.isrc, '') AS isrc,
-                   COALESCE(NULLIF(t.duration, 0), c.duration) AS duracao
-            FROM video_cache c
-            LEFT JOIN music.music_tracks t ON t.video_key = c.video_key
-            LEFT JOIN music.metadata_resolution r ON r.video_key = c.video_key
-            UNION ALL
-            SELECT '', r.audio_path, t.title, t.artists_json, t.album, t.isrc, t.duration
-            FROM music.music_tracks t
-            LEFT JOIN music.metadata_resolution r ON r.video_key = t.video_key
-            WHERE t.video_key NOT IN (SELECT video_key FROM video_cache)"""
-    else:
-        consulta = ("SELECT path AS caminho1, '' AS caminho2, title AS titulo, artists_json AS artistas, "
-                    "'' AS album, '' AS isrc, duration AS duracao FROM video_cache")
-    conexao = sqlite3.connect(_uri_leitura(downloads_db), uri=True)
-    conexao.row_factory = sqlite3.Row
     try:
-        if tem_metadados:
-            conexao.execute("ATTACH DATABASE ? AS music", (_uri_leitura(metadata_db),))
-        return conexao.execute(consulta).fetchall()
+        return conexao.execute(
+            "SELECT audio_path AS caminho, title AS titulo, artists_json AS artistas, album, isrc, "
+            "duration AS duracao FROM music_tracks WHERE audio_path != ''").fetchall()
     except sqlite3.DatabaseError as exc:
-        v("Biblioteca", f"não consegui ler o banco {downloads_db}: {exc}")
+        v("Biblioteca", f"não consegui ler o banco: {exc}")
         return []
-    finally:
-        conexao.close()
 
 
 def _tags(caminho: str) -> dict | None:
@@ -308,7 +279,7 @@ def _pelo_caminho(caminho: str, raiz: str) -> dict:
     return {"titulo": titulo, "artistas": artistas, "isrc": "", "album": "", "duracao": 0.0}
 
 
-def carregar_biblioteca(pasta_musicas: str, downloads_db: str, metadata_db: str) -> list[Musica]:
+def carregar_biblioteca(pasta_musicas: str, conexao: sqlite3.Connection | None) -> list[Musica]:
     musicas: list[Musica] = []
     vistos: set[Any] = set()
 
@@ -327,14 +298,13 @@ def carregar_biblioteca(pasta_musicas: str, downloads_db: str, metadata_db: str)
                               rm.normalize_isrc(dados.get("isrc")), str(dados.get("album") or ""),
                               float(dados.get("duracao") or 0)))
 
-    base = os.path.dirname(os.path.abspath(downloads_db))
-    for linha in ler_banco(downloads_db, metadata_db):
-        for bruto in (linha["caminho2"], linha["caminho1"]):
-            caminho = os.path.join(base, bruto) if bruto and not os.path.isabs(bruto) else bruto
-            if caminho and os.path.isfile(caminho):
-                guardar(caminho, {"titulo": linha["titulo"], "artistas": _lista(linha["artistas"]),
-                                  "isrc": linha["isrc"], "album": linha["album"], "duracao": linha["duracao"]})
-                break
+    import banco
+
+    for linha in ler_banco(conexao):
+        caminho = banco.absoluto(conexao, linha["caminho"])
+        if os.path.isfile(caminho):
+            guardar(caminho, {"titulo": linha["titulo"], "artistas": _lista(linha["artistas"]),
+                              "isrc": linha["isrc"], "album": linha["album"], "duracao": linha["duracao"]})
     do_banco = len(musicas)
 
     if os.path.isdir(pasta_musicas):
@@ -742,7 +712,6 @@ def _filtrar(playlists: list[tuple[str, str, list[FaixaSpotify]]], pedidos: list
 
 
 def executar(args: Any) -> int:
-    detalhado = (getattr(args, "verbose", 0) or 0) >= 1
     arquivo_spotify = os.path.abspath(args.csvfile)
     if not os.path.isfile(arquivo_spotify):
         print(f"Não achei {caminho_curto(arquivo_spotify)}. Rode antes: python plpython.py spotify",
@@ -755,10 +724,43 @@ def executar(args: Any) -> int:
         print("Nenhuma playlist para comparar.", file=sys.stderr)
         return 1
 
-    pasta_musicas = os.path.abspath(args.songs_dir or "songs")
-    pasta_playlists = os.path.abspath(args.playlist_dir or "playlists")
-    downloads_db = os.path.abspath(args.downloads_db)
-    biblioteca = carregar_biblioteca(pasta_musicas, downloads_db, os.path.abspath(args.metadata_db))
+    try:
+        conexao = _abrir_banco(args)
+    except (sqlite3.Error, OSError, RuntimeError) as exc:
+        print(f"Não foi possível abrir o banco: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return _sincronizar(args, conexao, playlists, arquivo_spotify)
+    finally:
+        if conexao is not None:
+            conexao.close()
+
+
+def _abrir_banco(args: Any) -> sqlite3.Connection | None:
+    """Só abre (ou converte) o banco se ele já existe; o sync não cria um banco vazio."""
+    import banco
+    from comandos._comum import abrir_banco, caminho_do_banco
+
+    caminho = caminho_do_banco(args)
+    if os.path.isfile(caminho) or banco.encontrar_bancos_antigos(caminho):
+        return abrir_banco(args, exigir=False)
+    return None
+
+
+def _sincronizar(args: Any, conexao: sqlite3.Connection | None,
+                 playlists: list[tuple[str, str, list[FaixaSpotify]]], arquivo_spotify: str) -> int:
+    import banco
+    from comandos._comum import caminho_do_banco, pastas_da_biblioteca, reparar_caminhos
+
+    caminho_db = caminho_do_banco(args)
+    detalhado = (getattr(args, "verbose", 0) or 0) >= 1
+    if conexao is not None:
+        pasta_musicas, pasta_playlists = pastas_da_biblioteca(conexao, args)
+        reparar_caminhos(conexao, args)  # MP3 que mudaram de lugar por fora (songs1 → songs)
+    else:
+        pasta_musicas = os.path.abspath(args.songs_dir or "songs")
+        pasta_playlists = os.path.abspath(args.playlist_dir or "playlists")
+    biblioteca = carregar_biblioteca(pasta_musicas, conexao)
     lido_em = time.strftime("%d/%m/%Y %H:%M", time.localtime(os.path.getmtime(arquivo_spotify)))
     total = sum(len(faixas) for _, _, faixas in playlists)
     print(f"Spotify: {qtd(len(playlists), 'playlist', 'playlists')}, {qtd(total, 'música', 'músicas')} "
@@ -787,6 +789,12 @@ def executar(args: Any) -> int:
           + (f" e {conferir} para conferir" if conferir else "")
           + f" → {caminho_curto(arquivo_faltando)}")
 
+    if args.apply and conexao is not None:  # o banco guarda onde fica a M3U de cada playlist do Spotify
+        ids = {nome: pid for pid, nome, _ in playlists}
+        for plano in planos:
+            if plano.nome in ids and (plano.existe or plano.itens):
+                banco.registrar_m3u(conexao, plano.nome, plano.arquivo, "spotify", ids[plano.nome])
+        conexao.commit()
     if not mudam:
         return 0
     if not args.apply:
@@ -796,7 +804,7 @@ def executar(args: Any) -> int:
     for plano in mudam:
         if plano.existe:
             if copia is None:
-                copia = os.path.join(os.path.dirname(downloads_db), "m3u_backup", time.strftime("%Y%m%d-%H%M%S"))
+                copia = os.path.join(os.path.dirname(caminho_db), "m3u_backup", time.strftime("%Y%m%d-%H%M%S"))
                 os.makedirs(copia, exist_ok=True)
             shutil.copy2(plano.arquivo, os.path.join(copia, os.path.basename(plano.arquivo)))
         gravar_m3u(plano.arquivo, plano.itens)

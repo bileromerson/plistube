@@ -54,7 +54,6 @@ FONTE_CANAL_TITULO = "canal_no_titulo"        # o canal é um dos lados de "A - 
 
 FONTES_OFICIAIS = {FONTE_MUSICA, FONTE_DESCRICAO, FONTE_CLIPE, FONTE_CREDITOS}
 FONTES_CATALOGO = FONTES_OFICIAIS | {FONTE_BUSCA, FONTE_COMPARACAO}  # título/artistas oficiais
-FONTES_CONFIAVEIS = FONTES_CATALOGO | {FONTE_PASTA, FONTE_BANCO, FONTE_WEB}
 DESCRICAO_FONTE = {
     FONTE_MUSICA: "faixa oficial no YouTube Music", FONTE_DESCRICAO: "descrição do YouTube Music",
     FONTE_CLIPE: "clipe oficial no YouTube Music", FONTE_CREDITOS: "créditos de música do YouTube",

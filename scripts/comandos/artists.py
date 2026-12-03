@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import argparse
 import copy
-import json
 import os
 import sqlite3
 
-from comandos._comum import (ativar_verbose, novo_parser, opcoes_bancos, opcoes_pastas, opcoes_verbose,
-                             traduzir_ajuda)
+from comandos._comum import (abrir_banco, ativar_verbose, novo_parser, opcoes_bancos, opcoes_pastas,
+                             opcoes_verbose, pastas_da_biblioteca, reparar_caminhos, traduzir_ajuda)
 
 NOME = "artists"
 APELIDOS = ("artistas",)
@@ -54,17 +53,6 @@ def criar_parser(prog: str = "plpython.py artists") -> argparse.ArgumentParser:
     return traduzir_ajuda(p)
 
 
-def _abrir(args: argparse.Namespace) -> sqlite3.Connection:
-    import pltube
-
-    base = os.getcwd()
-    downloads = os.path.join(base, args.downloads_db) if not os.path.isabs(args.downloads_db) else args.downloads_db
-    metadados = os.path.join(base, args.metadata_db) if not os.path.isabs(args.metadata_db) else args.metadata_db
-    if args.artists_db:
-        pltube.ARTISTAS_DB = os.path.abspath(args.artists_db)
-    return pltube.abrir_banco_estado(downloads, metadados)
-
-
 def _caminho_banco(conexao: sqlite3.Connection) -> str:
     return next((l[2] for l in conexao.execute("PRAGMA database_list") if l[1] == "artistas"), "")
 
@@ -92,18 +80,18 @@ def _listar(conexao: sqlite3.Connection, busca: str) -> int:
 def _corrigir_faixas(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
     """Faixas cujo artista é uma variação: troca pelo nome certo (tags, banco, pasta, M3U)."""
     import aplicar_metadados
+    import banco
     import banco_artistas
-    import pltube
     from verbose import colorir
 
-    pasta_musicas = os.path.abspath(args.songs_dir or "songs")
-    pasta_playlists = os.path.abspath(args.playlist_dir or "playlists")
-    pltube.SONGS_DIR, pltube.PLAYLISTS_DIR = pasta_musicas, pasta_playlists
-    pltube.LOG_FILE = os.path.join(os.getcwd(), "Logs.txt")
+    pasta_musicas, pasta_playlists = pastas_da_biblioteca(conexao, args)
+    if args.apply:
+        reparar_caminhos(conexao, args)  # MP3 que mudaram de lugar por fora (songs1 → songs)
 
     planos = []
-    for linha in conexao.execute("SELECT video_key FROM music.metadata_resolution ORDER BY video_key").fetchall():
-        salvo = pltube.carregar_resolucao(conexao, linha[0])
+    for linha in conexao.execute(
+            "SELECT video_key FROM music_tracks WHERE result_json != '' ORDER BY video_key").fetchall():
+        salvo = banco.carregar_resolucao(conexao, linha[0])
         if not salvo:
             continue
         resultado = copy.deepcopy(salvo["result"])
@@ -135,11 +123,7 @@ def _corrigir_faixas(conexao: sqlite3.Connection, args: argparse.Namespace) -> i
                 }
                 aplicar_metadados._aplicar_plano(conexao, plano, pasta_playlists)
             else:  # sem MP3: só o banco
-                conexao.execute(
-                    "UPDATE music.metadata_resolution SET result_json = ?, updated_at = CURRENT_TIMESTAMP "
-                    "WHERE video_key = ?", (json.dumps(resultado, ensure_ascii=False), video_key))
-                pltube._salvar_metadados_musica(conexao, video_key, resultado)
-                conexao.commit()
+                banco.salvar_resolucao(conexao, video_key, resultado)
             print(colorir(f"  ✓ {rotulo}: {mudanca}", "32"))
         except Exception as exc:  # noqa: BLE001 - mostra e segue
             conexao.rollback()
@@ -156,8 +140,8 @@ def executar(args: argparse.Namespace) -> int:
     from verbose import colorir
 
     try:
-        conexao = _abrir(args)
-    except (sqlite3.Error, OSError, ValueError) as exc:
+        conexao = abrir_banco(args)
+    except (sqlite3.Error, OSError, ValueError, RuntimeError) as exc:
         print(f"Não foi possível abrir o banco: {exc}")
         return 1
     try:

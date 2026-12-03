@@ -1,6 +1,6 @@
 """Comando `review`: consulta e confirma as faixas do banco SQL no terminal.
 
-Não precisa de nenhum programa de SQL instalado. Lê ./sql/ da pasta atual.
+Não precisa de nenhum programa de SQL instalado. Lê ./sql/biblioteca.sqlite3 da pasta atual.
 """
 
 from __future__ import annotations
@@ -13,8 +13,10 @@ import re
 import sqlite3
 import sys
 
+import banco as bd  # "banco" aqui são os valores do YouTube Music (ver _fontes)
 import pltube
-from comandos._comum import ativar_verbose, opcoes_verbose, novo_parser, opcoes_bancos, traduzir_ajuda
+from comandos._comum import (abrir_banco, ativar_verbose, novo_parser, opcoes_bancos, opcoes_verbose,
+                             pastas_da_biblioteca, reparar_caminhos, traduzir_ajuda)
 
 NOME = "review"
 APELIDOS = ("revisar",)
@@ -72,10 +74,10 @@ def criar_parser(prog: str = "plpython.py review") -> argparse.ArgumentParser:
                    help="com --answer: não pergunta nem altera estes campos (title, artists, album, isrc; "
                         "ex.: --skip album). Eles continuam pendentes, e as faixas que só têm problema "
                         "neles nem aparecem"),
-    r.add_argument("-s", "--songs-dir", dest="songs_dir", default="songs", metavar="PASTA",
-                   help="pasta das músicas (padrão: ./songs)")
-    r.add_argument("-p", "--playlist-dir", dest="playlist_dir", default="playlists", metavar="PASTA",
-                   help="pasta das M3Us, regravadas após cada correção (padrão: ./playlists)")
+    r.add_argument("-s", "--songs-dir", dest="songs_dir", metavar="PASTA",
+                   help="pasta das músicas (padrão: a guardada no banco, ou ./songs)")
+    r.add_argument("-p", "--playlist-dir", dest="playlist_dir", metavar="PASTA",
+                   help="pasta das M3Us, acertadas após cada correção (padrão: a guardada no banco, ou ./playlists)")
     opcoes_bancos(p)
     opcoes_verbose(p)
     return traduzir_ajuda(p)
@@ -83,20 +85,6 @@ def criar_parser(prog: str = "plpython.py review") -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     return executar(criar_parser().parse_args(argv))
-
-
-def _abrir(args: argparse.Namespace) -> sqlite3.Connection:
-    base = os.getcwd()
-    downloads = args.downloads_db if os.path.isabs(args.downloads_db) else os.path.join(base, args.downloads_db)
-    metadados = args.metadata_db if os.path.isabs(args.metadata_db) else os.path.join(base, args.metadata_db)
-    if not os.path.isfile(metadados):
-        raise FileNotFoundError(
-            f"banco não encontrado: {metadados}\n"
-            "Rode o comando na mesma pasta onde rodou o download, ou use --metadata-db/--downloads-db."
-        )
-    if getattr(args, "artists_db", None):
-        pltube.ARTISTAS_DB = os.path.abspath(args.artists_db)
-    return pltube.abrir_banco_estado(downloads, metadados)
 
 
 def _artistas(texto: str) -> str:
@@ -120,9 +108,9 @@ def _linhas(conexao: sqlite3.Connection, status: tuple[str, ...], busca: str,
         params += [f"%{busca}%"] * 3 + [busca]
     sql = (
         "SELECT t.video_key, t.video_id, t.title, t.artists_json, t.album, t.isrc, "
-        "t.metadata_status, t.review_note, r.audio_path "
-        "FROM music.music_tracks t LEFT JOIN music.metadata_resolution r ON r.video_key = t.video_key"
-        + (" WHERE " + " AND ".join(where) if where else "")
+        "t.metadata_status, t.review_note, t.audio_path "
+        "FROM music_tracks t WHERE t.result_json != ''"
+        + "".join(" AND " + condicao for condicao in where)
         + " ORDER BY t.metadata_status, t.artists_json, t.title"
     )
     return conexao.execute(sql, params).fetchall()
@@ -142,13 +130,13 @@ def listar(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
             if linha["isrc"]:
                 print(f"    ISRC: {linha['isrc']}")
             if linha["audio_path"]:
-                print(f"    arquivo: {pltube._resolver_caminho_banco(linha['audio_path'], conexao)}")
+                print(f"    arquivo: {bd.absoluto(conexao, linha['audio_path'])}")
             print(f"    https://youtu.be/{linha['video_id']}")
         if linha["review_note"]:
             for nota in linha["review_note"].split(" | "):
                 print(f"    • {nota}")
     contagem = conexao.execute(
-        "SELECT metadata_status, COUNT(*) FROM music.music_tracks GROUP BY metadata_status"
+        "SELECT metadata_status, COUNT(*) FROM music_tracks WHERE metadata_status != '' GROUP BY metadata_status"
     ).fetchall()
     print("\nTotal: " + ", ".join(f"{s}={n}" for s, n in contagem))
     if args.status == "open":
@@ -159,15 +147,15 @@ def listar(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
 def confirmar(conexao: sqlite3.Connection, ids: list[str], todos_observar: bool) -> int:
     if todos_observar:
         ids = [r[0] for r in conexao.execute(
-            "SELECT video_id FROM music.metadata_resolution WHERE status = 'NAO_CONFIRMADO'"
+            "SELECT video_id FROM music_tracks WHERE metadata_status = 'NAO_CONFIRMADO' AND result_json != ''"
         ).fetchall()]
     erros = 0
     for video_id in ids:
         linha = conexao.execute(
-            "SELECT video_key FROM music.metadata_resolution WHERE video_id = ? OR video_key = ?",
+            "SELECT video_key FROM music_tracks WHERE result_json != '' AND (video_id = ? OR video_key = ?)",
             (video_id, video_id),
         ).fetchone()
-        salvo = pltube.carregar_resolucao(conexao, linha["video_key"]) if linha else None
+        salvo = bd.carregar_resolucao(conexao, linha["video_key"]) if linha else None
         if not salvo:
             print(f"Não encontrado: {video_id}")
             erros += 1
@@ -188,7 +176,7 @@ def confirmar(conexao: sqlite3.Connection, ids: list[str], todos_observar: bool)
             (resultado.setdefault("scores", {}))[campo] = 1.0
         resultado["observations"] = []
         pltube.aprender_artistas(conexao, resultado, "manual")
-        pltube.salvar_resolucao(conexao, linha["video_key"], resultado, salvo.get("audio_path") or "")
+        bd.salvar_resolucao(conexao, linha["video_key"], resultado, salvo.get("audio_path") or "")
         caminho = salvo.get("audio_path") or ""
         if caminho and os.path.isfile(caminho):
             pltube.aplicar_tags_hibridas(caminho, resultado)
@@ -204,7 +192,8 @@ def consulta_sql(conexao: sqlite3.Connection, sql: str) -> int:
         cursor = conexao.execute(sql)
     except sqlite3.Error as exc:
         print(f"Erro no SQL: {exc}")
-        print("Tabelas: music.music_tracks, music.metadata_resolution, download_jobs, video_cache, playlist_items")
+        print("Tabelas: music_tracks (uma linha por música), playlists, playlist_items, correcoes_artistas, "
+              "artistas.artistas e artistas.variantes")
         return 1
     colunas = [c[0] for c in cursor.description or []]
     linhas = cursor.fetchall()
@@ -226,7 +215,7 @@ def exportar(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
             writer.writerow([
                 l["metadata_status"], l["video_id"], _artistas(l["artists_json"]), l["title"],
                 l["album"], l["isrc"], l["review_note"],
-                pltube._resolver_caminho_banco(l["audio_path"] or "", conexao),
+                bd.absoluto(conexao, l["audio_path"] or ""),
                 f"https://youtu.be/{l['video_id']}",
             ])
     print(f"{len(linhas)} faixa(s) exportada(s) para {args.export} (abre no Excel/LibreOffice)")
@@ -606,10 +595,7 @@ def responder(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Erro: {exc}", file=sys.stderr)
         return 2
-    pasta_musicas = os.path.abspath(args.songs_dir)
-    pasta_playlists = os.path.abspath(args.playlist_dir)
-    pltube.SONGS_DIR, pltube.PLAYLISTS_DIR = pasta_musicas, pasta_playlists
-    pltube.LOG_FILE = os.path.join(os.getcwd(), "Logs.txt")
+    pasta_musicas, pasta_playlists = pastas_da_biblioteca(conexao, args)
     os.makedirs(pasta_playlists, exist_ok=True)
 
     linhas = _linhas(conexao, STATUS_FILTRO[args.status], args.busca or "", getattr(args, "chaves", None))
@@ -627,7 +613,7 @@ def responder(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
     resolvidas = parciais = sem_resposta = puladas_skip = erros = 0
     anterior, acao = "", ""
     for posicao, linha in enumerate(linhas, 1):
-        salvo = pltube.carregar_resolucao(conexao, linha["video_key"])
+        salvo = bd.carregar_resolucao(conexao, linha["video_key"])
         if not salvo:
             continue
         resultado = salvo["result"]
@@ -755,8 +741,8 @@ def responder(conexao: sqlite3.Connection, args: argparse.Namespace) -> int:
 def executar(args: argparse.Namespace) -> int:
     ativar_verbose(args)
     try:
-        conexao = _abrir(args)
-    except (FileNotFoundError, sqlite3.Error, OSError) as exc:
+        conexao = abrir_banco(args)
+    except (FileNotFoundError, sqlite3.Error, OSError, RuntimeError) as exc:
         print(f"Erro: {exc}", file=sys.stderr)
         return 1
     try:
@@ -765,6 +751,9 @@ def executar(args: argparse.Namespace) -> int:
         if (args.default_ok or args.ignorar) and not args.responder:
             print("--default-ok e --skip só valem junto com --answer.", file=sys.stderr)
             return 2
+        if args.responder or args.aplicar_regras or args.ok or args.ok_all:
+            pastas_da_biblioteca(conexao, args)
+            reparar_caminhos(conexao, args)  # MP3 que mudaram de lugar por fora (songs1 → songs)
         if args.responder or args.aplicar_regras:
             codigo = responder(conexao, args) if args.responder else 0
             if args.aplicar_regras:
